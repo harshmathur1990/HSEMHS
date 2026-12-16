@@ -51,7 +51,7 @@ function new_record(ws::EmbeddedWorkspace)
         return (rk4 = [RK4Tape() for _ in 1:b.ny, _ in 1:b.nx],)
     end
     return (tapes = [PoissonTau.HeunTape() for _ in 1:b.ny, _ in 1:b.nx], z_col = zeros(s), z_al = zeros(s),
-            u_start = zeros(s), z_start = zeros(s), z_column = zeros(s))
+            u_start = zeros(s), z_start = zeros(s), z_column = zeros(s), align_ref = Ref(NaN))
 end
 
 """The record of a finished solve: inputs, a snapshot of the result and the stage tapes."""
@@ -68,15 +68,32 @@ end
 Collective. The cotangents of ln T and B of the last solve on `ws`, which must have been `solve_embedded!(...; record =
 true)` and valid, for the output cotangents `bar` (an `EquilibriumCotangent` on this rank's slab). The workspace and its
 record are not changed, so several cotangents can be pulled back through one solve.
+
+The Poisson modes differentiate the stationary point of Φ (the implicit-function theorem). A solve that stopped short of
+it (the default `polish = 0` usually does) has no such derivative, and an abnormal exit of the adjoint's own linear solve
+(an indefinite Hessian, an iteration limit far from the tolerance) means the same. The status is then :not_stationary, and
+`on_not_stationary` decides: `:error` (default) refuses, since the cotangents would be wrong (errors of order one, signs
+included, on the test fixtures); `:warn` returns them with a warning, `:ignore` silently (diagnostics only). Set
+`polish ≥ 3` in the Poisson options of a solve whose adjoint is wanted. The Poisson τ options that change the objective
+(`horiz_weight ≠ 1`, `lnp_bound`, `cut_dlnp`) are refused: the adjoint differentiates Φ without them.
 """
-function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; kw...)
+function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_not_stationary::Symbol = :error, kw...)
     t0 = time()
     shp = (length(ws.axis), ws.par.block.ny, ws.par.block.nx)
+    on_not_stationary in (:error, :warn, :ignore) ||
+        invalid("on_not_stationary must be :error, :warn or :ignore, got :$on_not_stationary")
     agree(ws.par.comm, "adjoint_embedded!($(ws.mode))") do
         ws.tape === nothing && invalid("no recorded solve on this workspace: call solve_embedded!(...; record = true) first " *
                                        "(any later solve ends the record)")
         ws.tape.ne_given && invalid("the last solve had a given electron density (lnne): it is forward only and has no adjoint")
         ws.tape.valid || invalid("the recorded solve is not valid ($(ws.tape.res.status.reason)); there is nothing to differentiate")
+        if gn_mode(ws.mode)
+            o = ws.poisson isa PoissonMassOptions ? ws.poisson.opts : ws.poisson
+            changed = [n for (n, on) in (("horiz_weight", o.horiz_weight != 1), ("lnp_bound", o.lnp_bound > 0),
+                                         ("cut_dlnp", o.cut_dlnp != 0)) if on]
+            isempty(changed) || invalid("the recorded solve used $(join(changed, ", ")), which change the objective the " *
+                                        "adjoint differentiates; it has no adjoint")
+        end
         for nm in COTANGENT_FIELDS
             a = getfield(bar, nm)
             size(a) == shp || invalid("cotangent $nm has size $(size(a)); this rank's slab is $shp (vertical, y, x)")
@@ -94,6 +111,12 @@ function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; kw.
         poisson_adjoint!(X̄, B̄, ws, bar, info; kw...)
     end
     info["seconds"] = time() - t0
+    if status === :not_stationary && on_not_stationary !== :ignore
+        msg = "adjoint_embedded!($(ws.mode)): the recorded solve is not at the stationary point the adjoint differentiates " *
+              "(Newton decrement $(get(info, "newton_decrement", NaN)), adjoint CG $(get(info, "cg_flag", "-")) at " *
+              "$(get(info, "cg_rel", NaN))); its cotangents would be wrong. Solve with polish ≥ 3 in the Poisson options"
+        on_not_stationary === :error ? invalid(msg) : @warn(msg)
+    end
     return EquilibriumAdjoint(X̄, B̄..., status, info)
 end
 
@@ -135,7 +158,7 @@ function column_tau_core!(X̄, B̄, ws::EmbeddedWorkspace, ū, z̄, lnP; l̄ = n
         PoissonTau.gauge_vjp!(par, z̄, rec.z_al, ws.axis)
     end
     ws.column.align == "ptot" && PoissonTau.align_ptot_vjp!(par, z̄, ū, X̄, B̄, rec.z_col, lnP, lT, t.Bx, t.By, t.Bz,
-                                                            ws.eos, ws.g)
+                                                            ws.eos, ws.g; ref = rec.align_ref[])
     mu = ws.view.mu
     @cols i j nx ny begin
         @inbounds begin
@@ -153,7 +176,9 @@ function tau_problem(ws::EmbeddedWorkspace)
     pr, c0 = PoissonTau.tp_setup(ws.par, ws.eos, ws.g, ws.axis, copy(t.lnT), copy(t.Bx), copy(t.By), copy(t.Bz), rec.z_start,
                                  ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), S = ws.fft, mu = ws.view.mu,
                                  slant = slant(ws.view), precond = pre, klow = o.klow, mass = mass_mode(ws.mode))
-    PoissonTau.evaluate!(pr, rec.u_start, c0); PoissonTau.tp_weights!(pr, ws.g, ws.dx)
+    st = t.res.status
+    PoissonTau.evaluate!(pr, rec.u_start, c0)
+    PoissonTau.tp_weights!(pr, ws.g, ws.dx; scales = get(st.stats, "layer_scales_fixed", false) ? st.stats["layer_scales"] : nothing)
     return pr, c0
 end
 
@@ -186,7 +211,8 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
         @views ū0[kc+1:nk, :, :] .= ū[kc+1:nk, :, :]
     else
         Xb, u0b, zrelb2, Bb, cg = PoissonTau.tau_stationary_vjp(pr, res.lnP, c, xb, rec.u_start, c0; cg_tol = cg_tol,
-                                                                cg_maxit = cg_maxit, gauss_newton = gauss_newton)
+                                                                cg_maxit = cg_maxit, gauss_newton = gauss_newton,
+                                                                fixed_scales = get(st.stats, "layer_scales_fixed", false))
         X̄ .+= Xb; ū0 .+= u0b; zrelb .+= zrelb2
         for k in 1:3
             B̄[k] .+= Bb[k]
@@ -202,8 +228,7 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
     # the start: the column HSE of this solve (a warm start adds the change of that column to an earlier solution, so
     # its derivative is the column's)
     column_tau_core!(X̄, B̄, ws, ū0, z̄0, log.(res.Pgas_start))
-    dec = get(info, "newton_decrement", 0.0)
-    return (isfinite(dec) && dec <= stationary_tol) ? :stationary : :not_stationary
+    return stationarity(info, stationary_tol)
 end
 """
 τ₅₀₀ of the height grid from χ (vertical columns or inclined rays): its adjoint for the cotangent τ̄ of `res.tau500` adds
@@ -248,6 +273,18 @@ function column_z_adjoint!(X̄, ws::EmbeddedWorkspace, bar)
 end
 
 """
+:stationary when the returned state is stationary (its undamped Newton decrement at most `tol`) and the adjoint's linear
+solve ended normally (converged, or at its iteration limit with a relative residual ≤ 1e-6); else :not_stationary. A start
+accepted unchanged has no solve and no decrement: :stationary.
+"""
+function stationarity(info, tol)
+    haskey(info, "newton_decrement") || return :stationary
+    dec = info["newton_decrement"]; flag = Symbol(info["cg_flag"]); rel = info["cg_rel"]
+    cg_ok = flag in (:converged, :start_within_tol, :zero_rhs) || (flag === :maxit && rel <= 1e-6)
+    return isfinite(dec) && dec <= tol && cg_ok ? :stationary : :not_stationary
+end
+
+"""
 Poisson modes: the column-HSE start, the implicit-function adjoint of the solved region and the fixed part (design/adjoint/03).
 Keywords: `cg_tol` (1e-8), `cg_maxit` (1000) of the adjoint solve, `gauss_newton` (false), `stationary_tol` (1e-6: the
 largest undamped Newton decrement ½ GᵀΔ/Φ of the returned state reported as :stationary).
@@ -271,14 +308,17 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
     ū0 = zeros(size(lT))                                              # cotangent of the column-HSE start ln P
     kc = st.stats["cut_level"]; R = kc:nk
     PoissonZ.continuation_vjp!(X̄, ū, lT, res.lnP, z, ws.eos, ws.g, kc)   # above z_cut: integrated from u at kc
-    if st.steps == 0                                                  # start accepted as it is below the cut
+    if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0         # start accepted as it is below the cut (unpolished)
         ū0[R, :, :] .+= ū[R, :, :]
     else
         Lx, Ly, Lz = PoissonZ.lorentz(par, t.Bx, t.By, t.Bz, z, ws.dx, ws.dy)
+        fixed = get(st.stats, "layer_scales_fixed", false)
         pr, u0R, _, _, _ = PoissonZ.zprob(par, ws.eos, ws.g, lT, Lx, Ly, Lz, res.Pgas_start, z, ws.dx, ws.dy;
-                                         zcut = o.z_cut_m, anchor_w = o.anchor_w, S = ws.fft)
+                                         zcut = o.z_cut_m, anchor_w = o.anchor_w, S = ws.fft,
+                                         layer_scales = fixed ? st.stats["layer_scales"] : nothing)
         Xb, Lxb, Lyb, Lzb, u0b, cg = PoissonZ.stationary_vjp(pr, res.lnP[R, :, :], u0R, ū[R, :, :]; cg_tol = cg_tol,
-                                                            cg_maxit = cg_maxit, gauss_newton = gauss_newton)
+                                                            cg_maxit = cg_maxit, gauss_newton = gauss_newton,
+                                                            fixed_scales = fixed)
         X̄[R, :, :] .+= Xb
         ū0[R, :, :] .+= u0b
         L̄ = (zeros(size(lT)), zeros(size(lT)), zeros(size(lT)))
@@ -295,6 +335,5 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
                             u = @view(lnP0[:, j, i]))
         end
     end
-    dec = get(info, "newton_decrement", 0.0)
-    return st.steps == 0 || (isfinite(dec) && dec <= stationary_tol) ? :stationary : :not_stationary
+    return stationarity(info, stationary_tol)
 end

@@ -544,13 +544,29 @@ bar = EquilibriumCotangent(ws)                                 # zeros on this r
 bar.rho .= …; bar.Pgas .= …; bar.z .= …                        # any of Pgas, lnP, rho, ne, chi500, tau500, logtau500, z
 adj = adjoint_embedded!(ws, bar)                               # collective; the record is kept, so several cotangents work
 adj.lnT, adj.Bx, adj.By, adj.Bz                                # ∂ℓ/∂ln T and ∂ℓ/∂B on the slab
-adj.status                                                     # :exact, :stationary or :not_stationary; details in adj.info
+adj.status                                                     # :exact or :stationary; details in adj.info
+tan = tangent_embedded!(ws, dlnT; Bx = dBx, By = dBy, Bz = dBz)  # the forward derivative (column modes on τ and mass axes)
 ```
 
 * **Column modes** (`:exact`): the derivative of the computation the solve made, with its discrete choices (RK4 substep
   counts, table cells, τ top-closure branch, alignment level and median column, interpolation brackets) fixed. The Heun
   steps of the τ and mass axes are differentiated through their state-dependent lengths; the τ-hydrostatic top closure by
-  the implicit function theorem. Agrees with finite differences of the solver to 3e-10…3e-8.
+  the implicit function theorem. Agrees with finite differences of the solver to 3e-10…3e-8. `tangent_embedded!` (τ and
+  mass axes) is the same derivative forward: it agrees with the adjoint to 1e-12 and with finite differences to 1e-9 in
+  ln T directions; in B directions z (~1e8 m) moves by ~0.1 m, so finite differences of z are round-off limited (~1e-7/h).
+* **The alignment reference.** With `align = "ptot"` every column is shifted so that its total pressure equals one
+  reference at one height. By default that is the median bottom total pressure of each solve, and the derivatives take
+  the median's derivative as that of the middle column. Over many columns the median is not differentiable at the scale
+  of a solver step: the columns reorder around it, it moves with the columns near it, and every column's height moves
+  with it. On a 252² inversion map this made the height derivative wrong by 93% in every column for 1 K steps (and the
+  derivatives of everything computed from the heights with it); on a 64² test map the median's slope already has the
+  wrong sign for 1.5 K steps. A solve that is differentiated across trials should fix the reference: `ColumnTauOptions(align_reference
+  = lnP)` (ln Pa), or `set_alignment_reference!(ws, alignment_reference(ws))` after a first solve. Its derivative is then
+  zero and the other columns no longer move with any one column. The record keeps the reference its solve used.
+* **The Poisson weights' layer scales.** Φ weights each layer by its median scale height P/(ρg) (and, on the τ and mass
+  axes, the median height step) of the start, with the same median-column derivative. `set_layer_scales!(ws,
+  layer_scales(ws))` after a first solve fixes them for later solves (`layer_scales(ws)`: those the last Poisson solve used),
+  and the adjoint then takes the weights as constants.
 * **Poisson modes**: the implicit-function derivative of the stationary point of Φ, with the exact Hessian (Hessian–vector
   products by differences of the exact gradient), the start-dependent weights through their layer medians, the hydrostatic
   continuation (height grid) or the fixed part above the cut and the gauge (τ and mass axes), and the column-HSE start.
@@ -562,10 +578,16 @@ adj.status                                                     # :exact, :statio
   Hessian after the Gauss–Newton solve. The Gauss–Newton solves damp every step, and their own decrement is measured
   with that damping, so a slow direction can remain far from stationary while the decrement is small: on the 11 × 12
   height-grid fixture 1000 steps were not enough, while 30 steps and 4 Newton steps reach a decrement of 1e-25. With
-  polish the returned state is the one the adjoint differentiates (agreement 1.3e-9…1.3e-7); without it, check
-  `adj.status`.
-* Keywords of `adjoint_embedded!`: `cg_tol` (1e-10), `cg_maxit` (1000), `gauss_newton` (false: the Gauss–Newton Hessian
-  instead, for comparison), `stationary_tol` (1e-6). A solve with a given nₑ (`lnne`) is forward only and has no adjoint.
+  polish the returned state is the one the adjoint differentiates (agreement 1.3e-9…1.3e-7). Without it the adjoint of
+  the default mhs-poisson-z settings was wrong by up to 177%, with the wrong sign for some cotangents.
+* **A Poisson solve short of its stationary point is refused.** `adj.status` is `:not_stationary` when the returned state
+  is not stationary or the adjoint's own CG solve ended abnormally (an indefinite Hessian, or its iteration limit with a
+  relative residual above 1e-6); `on_not_stationary` then decides: `:error` (default: `adjoint_embedded!` throws),
+  `:warn`, or `:ignore` (diagnostics only). The τ and mass-axis options that change Φ (`horiz_weight ≠ 1`, `lnp_bound`,
+  `cut_dlnp`) are refused outright: the adjoint differentiates Φ without them.
+* Keywords of `adjoint_embedded!`: `on_not_stationary` (`:error`), `cg_tol` (1e-10), `cg_maxit` (1000), `gauss_newton`
+  (false: the Gauss–Newton Hessian instead, for comparison), `stationary_tol` (1e-6). A solve with a given nₑ (`lnne`) is
+  forward only and has no adjoint.
 
 ## Stopping, status and what "finished" means
 
@@ -777,8 +799,13 @@ were not compared across cuts.
   2 nodes (MPI-bound CG, see above).
 * `full-mhs-z`: no production run has met its stopping rule; a run on the full cube takes more than a day on 4 nodes.
 * Adjoint: the EOS derivatives are those of the table interpolant; at its slope breaks (table node pairs 1e-9 apart) the
-  derivative is one-sided. The Poisson adjoints are exact only at a stationary state (use `polish` in the embedding options); the weights'
-  dependence on the start goes through one median column per layer (exact away from ties).
+  derivative is one-sided. The Poisson adjoints are exact only at a stationary state (use `polish` in the embedding
+  options; otherwise `adjoint_embedded!` refuses). The alignment reference and the Poisson weights' layer scales are
+  medians over the columns, differentiated through the middle column: fix them for anything differentiated across
+  trials (`set_alignment_reference!`, `set_layer_scales!`). The Heun substep counts of the τ and mass axes change between
+  neighbouring states, so the column heights and pressures jump by about one truncation error there: a finite
+  difference across such a switch is wrong in that column (about 1% of the ln P derivative norm on a 64² test map, from
+  one to 85 columns depending on the step); the tangent and adjoint are the one-sided derivatives.
 
 **Code follow-ups:** propagate the full driver's status into `scripts/run.jl`; in `solve_tau` decide whether the damping
 should also be lowered after a full *scaled* step (`α == sc`, currently only `α == 1`); convert units of T and B in the

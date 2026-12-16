@@ -39,9 +39,16 @@ Base.@kwdef struct ColumnZOptions
     mu::Float64 = 1.0
 end
 
-"""Column HSE on the τ grid (`[tau_grid]`): no pressure anchor, the top closure P = g τ ρ/χ sets the pressure."""
+"""
+Column HSE on the τ grid (`[tau_grid]`): no pressure anchor, the top closure P = g τ ρ/χ sets the pressure. With
+align = "ptot" the columns are shifted to put one total pressure at one height: `align_reference` (ln of it, Pa) when
+finite, else the median bottom total pressure of each solve. That median is not differentiable at the scale of a solver
+step once there are many columns (they reorder around it), so a solve that is differentiated across trials (an inversion)
+should fix it, e.g. at the median of its first solve (`set_alignment_reference!`).
+"""
 Base.@kwdef struct ColumnTauOptions
     align::String = "ptot"            # "ptot" | "none"
+    align_reference::Float64 = NaN    # ln (P + B²/2μ₀) [Pa] the columns are aligned on; NaN: the median of each solve
 end
 
 """Poisson step on the height grid (`[poisson]`). `rms_atol` > 0 accepts an already balanced start in zero steps."""
@@ -179,8 +186,11 @@ function option_errors(o::ColumnZOptions, z::AbstractVector)
     return e
 end
 
-option_errors(o::ColumnTauOptions, lt::AbstractVector) =
-    push_if!(String[], o.align in ("ptot", "none"), "align must be \"ptot\" or \"none\", got \"$(o.align)\"")
+function option_errors(o::ColumnTauOptions, lt::AbstractVector)
+    e = push_if!(String[], o.align in ("ptot", "none"), "align must be \"ptot\" or \"none\", got \"$(o.align)\"")
+    push_if!(e, isnan(o.align_reference) || isfinite(o.align_reference), "align_reference must be finite or NaN")
+    push_if!(e, isnan(o.align_reference) || o.align == "ptot", "align_reference needs align = \"ptot\"")
+end
 
 function solver_errors(e, o)
     push_if!(e, o.max_steps >= 1, "poisson max_steps must be ≥ 1")
@@ -386,6 +396,7 @@ mutable struct EmbeddedWorkspace
     view::ViewOptions
     warm::Any                         # mhs-poisson-ltau, -logm: (ln P on levels k_c…, cut heights) of the last valid solve and of its column HSE, or nothing
     tape::Any                         # what adjoint_embedded! needs from the last solve when it was recorded (Adjoint.jl), or nothing
+    layer_scales::Any                 # Poisson modes: fixed layer scales of Φ's weights (set_layer_scales!), or nothing (medians)
 end
 
 height_mode(mode) = mode in (:column_hse_z, :mhs_poisson_z)
@@ -396,6 +407,63 @@ gn_mode(mode) = mode in (:mhs_poisson_ltau, :mhs_poisson_logm)
 
 """Owned global x indices of this workspace's slab."""
 owned_columns(ws::EmbeddedWorkspace) = owned_x(ws.par)
+
+"""
+    alignment_reference(ws) -> Float64
+
+ln of the total pressure [Pa] the last solve aligned the columns on (τ and column-mass grids, align = "ptot"): the fixed
+reference when one is set, else that solve's median bottom total pressure. NaN before a solve or without alignment.
+"""
+function alignment_reference(ws::EmbeddedWorkspace)
+    ws.column isa ColumnTauOptions && ws.column.align == "ptot" || return NaN
+    log(get(ws.res.status.stats, "align_total_pressure_Pa", NaN))
+end
+
+"""
+    set_alignment_reference!(ws, lnp) -> ws
+
+Fix the total pressure the columns are aligned on at exp(`lnp`) Pa for every later solve (NaN restores the median of
+each solve). The record of an earlier solve keeps the reference it used, so its derivatives are unchanged. Collective
+in effect: every rank must set the same value.
+"""
+function set_alignment_reference!(ws::EmbeddedWorkspace, lnp::Real)
+    ws.column isa ColumnTauOptions || invalid("an alignment reference needs a τ or column-mass mode, not :$(ws.mode)")
+    o = ColumnTauOptions(align = ws.column.align, align_reference = Float64(lnp))
+    e = option_errors(o, ws.axis); isempty(e) || invalid(join(e, "; "))
+    ws.column = o
+    return ws
+end
+
+"""
+    layer_scales(ws) -> NamedTuple or nothing
+
+The layer scales of Φ's weights the last Poisson solve used: (H = H̄ per solved layer, dz = Δz̄ per face) on the τ and
+mass grids, (H = H̄,) on the height grid; `nothing` before a Poisson solve. By default they are the layer medians of the
+start (P/(ρ g), and the face heights' differences), which are not differentiable at the scale of a solver step once
+there are many columns; an inversion fixes them (`set_layer_scales!`), e.g. at those of its first solve.
+"""
+layer_scales(ws::EmbeddedWorkspace) = get(ws.res.status.stats, "layer_scales", nothing)
+
+"""
+    set_layer_scales!(ws, scales) -> ws
+
+Fix the layer scales of Φ's weights for every later Poisson solve (`scales` as `layer_scales` returns them; `nothing`
+restores the medians of each solve). Their lengths must match the solved layers (the cut level and the axis). The record
+of an earlier solve keeps the scales it used. Every rank must set the same values.
+"""
+function set_layer_scales!(ws::EmbeddedWorkspace, scales)
+    poisson_mode(ws.mode) || invalid("layer scales belong to the Poisson modes, not :$(ws.mode)")
+    if scales !== nothing
+        fields = height_mode(ws.mode) ? (:H,) : (:H, :dz)
+        all(f -> hasproperty(scales, f), fields) || invalid("layer scales need the fields $(join(fields, ", "))")
+        all(f -> all(v -> isfinite(v) && v > 0, getproperty(scales, f)), fields) ||
+            invalid("layer scales must be finite and positive")
+        scales = NamedTuple{fields}(Tuple(Float64.(collect(getproperty(scales, f))) for f in fields))
+    end
+    ws.layer_scales = scales
+    return ws
+end
+
 """Global x range rank `r` of `nranks` owns for NX columns (the slab layout `prepare_embedded` uses)."""
 slab_range(NX::Int, nranks::Int, r::Int) = (b = block_range(NX, nranks, r); b[1]:b[1]+b[2]-1)
 
@@ -476,7 +544,7 @@ function prepare_embedded(comm::MPI.Comm, mode::Symbol; axis, x, y, eos, g, colu
     end
     res = EquilibriumResult(length(ax), length(ys), b.nx)
     return EmbeddedWorkspace(mode, par, ax, xs, ys, dx, dy, tab, Float64(g), col, poisson, fft, res, logf, progress,
-                             view, nothing, nothing)
+                             view, nothing, nothing, nothing)
 end
 
 """Release the communicators of the workspace's slab context (collective). The workspace cannot be used afterwards."""
@@ -753,7 +821,8 @@ function poisson_z!(ws::EmbeddedWorkspace, lT, bx, by, bz, st)
     sol = PoissonZ.solve_pressure(par, ws.eos, ws.g, lT, Lx, Ly, Lz, res.Pgas_start, z, ws.dx, ws.dy;
                                   zcut = o.z_cut_m, maxouter = o.max_steps, rtol = o.rtol, anchor_w = o.anchor_w,
                                   cg_tol = o.cg_tol, cg_maxit = o.cg_maxit, n_consec = o.n_consec, logf = ws.logf,
-                                  S = ws.fft, rms_atol = o.rms_atol, polish = o.polish)
+                                  S = ws.fft, rms_atol = o.rms_atol, polish = o.polish, layer_scales = ws.layer_scales)
+    st.stats["layer_scales"] = (H = sol.H,); st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing
     res.Pgas .= sol.P
     res.lnP .= log.(sol.P)
     st.reason = sol.reason; st.steps = sol.steps; st.phi0 = sol.Φ0; st.phi = sol.Φ; st.rms0 = sol.rms0; st.rms = sol.rms
@@ -791,7 +860,8 @@ end
 function column_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; rec = nothing)
     res = ws.res; o = ws.column
     lnP, z, nfailed, Pt, nb, nbad = PoissonTau.column_hse_tau(ws.par, ws.axis, lT, bx, by, bz, ws.eos, ws.g;
-                                                              align = o.align, progress = ws.progress, mu = ws.view.mu,
+                                                              align = o.align, align_reference = o.align_reference,
+                                                              progress = ws.progress, mu = ws.view.mu,
                                                               mass = mass_mode(ws.mode), rec = rec)
     res.lnP .= lnP; res.z .= z; res.Pgas .= exp.(lnP)
     st.stats["columns_failed"] = nfailed
@@ -830,7 +900,11 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         eta_max = o.eta_max, precond = o.precond, klow = o.klow, damping = o.damping,
                                                         qual_maxit = o.qual_maxit, horiz_weight = o.horiz_weight,
                                                         lnp_bound = o.lnp_bound, cut_dlnp = o.cut_dlnp,
-                                                        mass = mass_mode(ws.mode))
+                                                        mass = mass_mode(ws.mode), layer_scales = ws.layer_scales)
+    if info.weights !== nothing
+        st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
+        st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing
+    end
     if info.reason == :eos_out_of_envelope
         fill!(res.eos_flags, EOS_OUT_OF_ENVELOPE)
         return fail!(st, :eos_out_of_envelope, 1, "the Poisson start state on the $(mass_mode(ws.mode) ? "mass" : "τ") grid lies outside the EOS table")
@@ -840,7 +914,7 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
         pp, c0 = PoissonTau.tp_setup(par, ws.eos, ws.g, lt, lT, bx, by, bz, zs, ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu),
                                      S = ws.fft, mu = ws.view.mu, slant = slant(ws.view), precond = pre, klow = o.klow,
                                      mass = mass_mode(ws.mode))
-        PoissonTau.evaluate!(pp, us, c0); PoissonTau.tp_weights!(pp, ws.g, ws.dx)
+        PoissonTau.evaluate!(pp, us, c0); PoissonTau.tp_weights!(pp, ws.g, ws.dx; scales = ws.layer_scales)
         c = z[kc, :, :]
         st.stats["polish_steps"], st.stats["polish_decrement"] = PoissonTau.tau_newton_polish!(pp, u, c; steps = o.polish)
         z = copy(pp.z); Φ = PoissonTau.evaluate!(pp, u, c)[1]

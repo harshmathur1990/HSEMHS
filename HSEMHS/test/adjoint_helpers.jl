@@ -82,6 +82,17 @@ function adjoint_workspace(comm, case, inp, tab)
                               poisson = poi, view = view)
 end
 
+"""
+As an inversion does: one solve at (lnT, B), then its alignment reference (τ and mass grids, align = "ptot") and its
+layer scales (Poisson modes) fixed for every later solve.
+"""
+function freeze_references!(ws, lnT, B)
+    H.solve_embedded!(ws, lnT, B...)
+    ws.column isa H.ColumnTauOptions && ws.column.align == "ptot" && H.set_alignment_reference!(ws, H.alignment_reference(ws))
+    H.poisson_mode(ws.mode) && H.set_layer_scales!(ws, H.layer_scales(ws))
+    return ws
+end
+
 """Global sum over the workspace's communicator."""
 gsum_ws(ws, v) = MPI.Allreduce(v, +, ws.par.comm)
 
@@ -101,6 +112,7 @@ function adjoint_dot_error(comm, case, inp, tab; seed = 20261124, hs = (1e-4, 1e
     dB = case.B ? ntuple(_ -> 0.05 * Bs .* smooth_field(rng, nk, NY, NX)[:, :, ir], 3) : ntuple(_ -> zeros(nk, NY, length(ir)), 3)
     lnT = off_breaks(inp.lnT[:, :, ir], tab)
     B0 = case.B ? (inp.Bx[:, :, ir], inp.By[:, :, ir], inp.Bz[:, :, ir]) : ntuple(_ -> zeros(nk, NY, length(ir)), 3)
+    get(case, :freeze, false) && freeze_references!(ws, lnT, B0)
 
     res = H.snapshot(H.solve_embedded!(ws, lnT, B0...; record = true))
     res.status.valid || error("$(case.name): the centre solve is invalid ($(res.status.reason))")

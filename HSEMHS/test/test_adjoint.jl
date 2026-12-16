@@ -235,5 +235,136 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, bad)                                  # wrong shape
         H.free_embedded!(ws)
     end
+
+    # the forward tangent (tangent_embedded!, column modes on the τ and mass axes) against central differences of every
+    # output and against the adjoint. Directions in ln T and in B. B moves z by ~0.1 m on heights of ~1.6e8 m, so a
+    # central difference of z has a round-off floor of ~1e-7/h relative, and on the mass axis (P = μ g m fixed, B²/2μ₀ on
+    # top of it) a larger truncation error: the best step there is ~1e-3, good to ~1e-4. An output the tangent leaves
+    # exactly zero (P on the mass axis) must have a central difference at round-off (1e-10 of its value), not a relative
+    # error against it.
+    @testset "JVP: $(case.name), $(bdir ? "B" : "ln T") direction" for case in
+            filter(c -> c.mode in (:column_hse_ltau, :column_hse_logm), adjoint_cases(; poisson = false)), bdir in (false, true)
+        (bdir && !case.B) && continue
+        inp = adjoint_inputs(case.grid); nk, NY, NX = size(inp.lnT)
+        ws = adjoint_workspace(comm, case, inp, tab); ir = H.owned_columns(ws)
+        r = MersenneTwister(31)
+        dT = bdir ? zeros(nk, NY, length(ir)) : 0.05 .* smooth_field(r, nk, NY, NX)[:, :, ir]
+        Bs = max(maximum(abs, inp.Bx), maximum(abs, inp.By), maximum(abs, inp.Bz), 1e-3)
+        dB = ntuple(_ -> bdir ? 0.05 * Bs .* smooth_field(r, nk, NY, NX)[:, :, ir] : zeros(nk, NY, length(ir)), 3)
+        lnT = off_breaks(inp.lnT[:, :, ir], tab)
+        B0 = case.B ? (inp.Bx[:, :, ir], inp.By[:, :, ir], inp.Bz[:, :, ir]) : ntuple(_ -> zeros(nk, NY, length(ir)), 3)
+        res = H.snapshot(H.solve_embedded!(ws, lnT, B0...; record = true))
+        tan = H.tangent_embedded!(ws, dT; Bx = dB[1], By = dB[2], Bz = dB[3])
+        outs = (:Pgas, :lnP, :rho, :ne, :chi500, :z)
+        bar = H.EquilibriumCotangent(ws); lhs = 0.0
+        for nm in outs
+            v = getfield(res, nm)
+            b = randn(r, nk, NY, NX)[:, :, ir] ./ (nm == :z ? fill(1e5, size(v)) : ifelse.(v .== 0, 1.0, abs.(v)))
+            getfield(bar, nm) .= b; lhs += sum(b .* getfield(tan, nm))
+        end
+        adj = H.adjoint_embedded!(ws, bar)
+        rhs = sum(adj.lnT .* dT) + sum(adj.Bx .* dB[1]) + sum(adj.By .* dB[2]) + sum(adj.Bz .* dB[3])
+        @test abs(lhs - rhs) <= 1e-8 * max(abs(lhs), abs(rhs))
+        D(h) = (rp = H.snapshot(H.solve_embedded!(ws, lnT .+ h .* dT, (B0 .+ h .* dB)...));
+                rm = H.snapshot(H.solve_embedded!(ws, lnT .- h .* dT, (B0 .- h .* dB)...));
+                Dict(nm => (getfield(rp, nm) .- getfield(rm, nm)) ./ (2h) for nm in outs))
+        best = Dict(nm => Inf for nm in outs)
+        mass = case.mode == :column_hse_logm
+        for h in (bdir ? (1e-1, 3e-2, 1e-2, 3e-3, 1e-3) : (1e-3, 1e-4, 1e-5))
+            d1 = D(h); d2 = D(h / 2)
+            for nm in outs, d in (d1[nm], d2[nm], (4 .* d2[nm] .- d1[nm]) ./ 3)
+                t = getfield(tan, nm); v = getfield(res, nm)
+                # a zero tangent: the difference relative to the value, scaled so that 1e-10 of it reads as 1e-6
+                best[nm] = min(best[nm], maximum(abs, t) == 0 ? 1e4 * maximum(abs, d) / (1 + maximum(abs, v)) :
+                                         maximum(abs, d .- t) / maximum(abs, d))
+            end
+        end
+        @info "JVP check" case = case.name direction = bdir ? "B" : "ln T" best...
+        for nm in outs
+            @test best[nm] < (bdir && nm == :z ? (mass ? 2e-4 : 1e-5) : 1e-6)
+        end
+        H.free_embedded!(ws)
+    end
+
+    # The alignment reference. With the median of each solve, a change of the median column moves every other column
+    # by its own amount (the shift is the reference change times that column's scale height). With the reference fixed,
+    # the other columns move only by the uniform gauge shift. The derivatives with it fixed pass the dot-product check.
+    # (On the mass axis the bottom pressure is μ g m in every column, so with B = 0 ln T cannot move the median; only the
+    # fixed case is checked there.)
+    @testset "alignment reference: median vs fixed ($(mass ? "mass" : "τ") axis)" for mass in (false, true)
+        grid = mass ? :logm : :ltau; inp = adjoint_inputs(grid); nk, NY, NX = size(inp.lnT)
+        case = (mode = mass ? :column_hse_logm : :column_hse_ltau, view = PPV, align = "ptot", anchor = :bottom,
+                adapt = true, top = :exp_tail, poisson = (;))
+        Z = ntuple(_ -> zeros(nk, NY, NX), 3)
+        spread = Dict{Bool,Float64}()
+        for fixed in (false, true)
+            ws = adjoint_workspace(comm, case, inp, tab)
+            r0 = H.snapshot(H.solve_embedded!(ws, inp.lnT, Z...))
+            fixed && H.set_alignment_reference!(ws, H.alignment_reference(ws))
+            @test H.alignment_reference(ws) ≈ median(vec(r0.lnP[end, :, :]))      # B = 0: P_tot = P
+            bott = vec(r0.lnP[end, :, :]); m = sortperm(bott)[cld(length(bott), 2)]      # a middle column
+            j0, i0 = Tuple(CartesianIndices((NY, NX))[m])
+            lT = copy(inp.lnT); lT[:, j0, i0] .+= 0.02
+            r1 = H.snapshot(H.solve_embedded!(ws, lT, Z...))
+            dz = r1.z .- r0.z; others = [CartesianIndex(j, i) for j in 1:NY, i in 1:NX if (j, i) != (j0, i0)]
+            shifts = [dz[k, I] for k in 1:nk, I in others]
+            spread[fixed] = (maximum(shifts) - minimum(shifts)) / maximum(abs, r0.z)
+            H.free_embedded!(ws)
+        end
+        @info "alignment: spread of the other columns' height change" mass median = spread[false] fixed = spread[true]
+        @test spread[true] < 1e-12
+        mass || @test spread[false] > 1e3 * max(spread[true], 1e-16)
+        c = (name = "fixed reference", mode = case.mode, grid = grid, view = PPV, align = "ptot", anchor = :bottom,
+             adapt = true, top = :exp_tail, B = true, tol = 1e-6, poisson = (;), freeze = true)
+        r = adjoint_dot_error(comm, c, inp, tab)
+        @test r.err < 1e-6
+        ws = adjoint_workspace(comm, merge(case, (align = "none",)), inp, tab)
+        @test_throws H.InvalidInput H.set_alignment_reference!(ws, 10.0)                      # align = "none"
+        H.free_embedded!(ws)
+        @test !isempty(H.option_errors(H.ColumnTauOptions(align_reference = Inf), inp.axis))
+    end
+
+    # The layer scales of the Poisson weights: fixing those of a solve reproduces it, and its derivatives (the weights now
+    # constants) pass the dot-product check.
+    @testset "Poisson layer scales fixed: $(case.name)" for case in
+            filter(c -> c.name in ("mhs-poisson-z", "mhs-poisson-ltau", "mhs-poisson-logm"), adjoint_cases())
+        inp = adjoint_inputs(case.grid)
+        ws = adjoint_workspace(comm, case, inp, tab)
+        lT = off_breaks(inp.lnT, tab)
+        r0 = H.snapshot(H.solve_embedded!(ws, lT, inp.Bx, inp.By, inp.Bz))
+        H.set_layer_scales!(ws, H.layer_scales(ws))
+        r1 = H.snapshot(H.solve_embedded!(ws, lT, inp.Bx, inp.By, inp.Bz))
+        @test r1.lnP == r0.lnP && r1.z == r0.z
+        @test r1.status.stats["layer_scales_fixed"] && !r0.status.stats["layer_scales_fixed"]
+        @test_throws H.InvalidInput H.set_layer_scales!(ws, (H = [1.0, -1.0],))
+        H.free_embedded!(ws)
+        r = adjoint_dot_error(comm, merge(case, (freeze = true,)), inp, tab)
+        @info "adjoint check, layer scales fixed" case = case.name err = r.err status = r.status
+        @test r.err < case.tol
+        @test r.status == :stationary
+    end
+
+    # A Poisson solve short of its stationary point has no implicit-function derivative: the adjoint refuses by default
+    # (it used to return cotangents off by order one), warns or returns quietly on request; options that change Φ are
+    # refused.
+    @testset "Poisson adjoint: stationarity and options" begin
+        inp = adjoint_inputs(:z)
+        case = only(filter(c -> c.name == "mhs-poisson-z", adjoint_cases()))
+        ws = adjoint_workspace(comm, merge(case, (poisson = (max_steps = 3,),)), inp, tab)    # polish = 0, a short solve
+        H.solve_embedded!(ws, off_breaks(inp.lnT, tab), inp.Bx, inp.By, inp.Bz; record = true)
+        bar = H.EquilibriumCotangent(ws); bar.Pgas .= 1e-3
+        @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar)
+        adj = @test_logs (:warn,) match_mode=:any H.adjoint_embedded!(ws, bar; on_not_stationary = :warn)
+        @test adj.status == :not_stationary
+        @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
+        @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar; on_not_stationary = :maybe)
+        H.free_embedded!(ws)
+        inp = adjoint_inputs(:ltau)
+        case = only(filter(c -> c.name == "mhs-poisson-ltau", adjoint_cases()))
+        ws = adjoint_workspace(comm, merge(case, (poisson = merge(case.poisson, (horiz_weight = 2.0,)),)), inp, tab)
+        H.solve_embedded!(ws, off_breaks(inp.lnT, tab), inp.Bx, inp.By, inp.Bz; record = true)
+        @test_throws H.InvalidInput H.adjoint_embedded!(ws, H.EquilibriumCotangent(ws); on_not_stationary = :ignore)
+        H.free_embedded!(ws)
+    end
   end
 end
