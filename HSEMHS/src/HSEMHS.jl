@@ -71,7 +71,8 @@ include("Driver.jl")
 
 # The embedded API (Embedded.jl) for callers that own MPI and threading.
 export prepare_embedded, solve_embedded!, free_embedded!, snapshot, agree,
-       EquilibriumCotangent, EquilibriumAdjoint, adjoint_embedded!, tangent_embedded!,
+       EquilibriumCotangent, EquilibriumAdjoint, adjoint_embedded!, tangent_embedded!, alignment_reference,
+       set_alignment_reference!, layer_scales, set_layer_scales!,
        prepare_column_hse_z, prepare_column_hse_ltau, prepare_mhs_poisson_z, prepare_mhs_poisson_ltau,
        prepare_column_hse_logm, prepare_mhs_poisson_logm,
        ColumnZOptions, ColumnTauOptions, ColumnMassOptions, PoissonZOptions, PoissonTauOptions, PoissonMassOptions, ViewOptions, option_errors,

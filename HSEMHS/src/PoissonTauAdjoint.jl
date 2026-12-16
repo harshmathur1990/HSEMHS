@@ -218,9 +218,11 @@ end
 
 """
 Adjoint of `align_ptot!` (collective). `zbar` is the cotangent of the aligned heights and becomes that of the heights
-before alignment (`z_col`); the cotangents of ln P, ln T and B are added to `ubar`, `Xbar`, `Bbar` (a 3-tuple).
+before alignment (`z_col`); the cotangents of ln P, ln T and B are added to `ubar`, `Xbar`, `Bbar` (a 3-tuple). `ref`:
+the fixed reference the solve used (it gets no cotangent), or NaN for the median of the bottoms (its cotangent goes to
+the middle column(s)).
 """
-function align_ptot_vjp!(par, zbar, ubar, Xbar, Bbar, z_col, lnP, lT, Bx, By, Bz, tab, g)
+function align_ptot_vjp!(par, zbar, ubar, Xbar, Bbar, z_col, lnP, lT, Bx, By, Bz, tab, g; ref = NaN)
     nt, ny, nx = size(z_col)
     Bm(k, j, i) = (Bx[k, j, i]^2 + By[k, j, i]^2 + Bz[k, j, i]^2) / (2MU0)
     lpt(k, j, i) = log(exp(lnP[k, j, i]) + Bm(k, j, i))
@@ -231,8 +233,9 @@ function align_ptot_vjp!(par, zbar, ubar, Xbar, Bbar, z_col, lnP, lT, Bx, By, Bz
         Bbar[2][k, j, i] += w * By[k, j, i] / (MU0 * D)
         Bbar[3][k, j, i] += w * Bz[k, j, i] / (MU0 * D)
     end
+    fixed = isfinite(ref)
     bottoms = [lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]
-    ref = gquantiles(par, [bottoms], 0.5)[1]
+    fixed || (ref = gquantiles(par, [bottoms], 0.5)[1])
     refbar = zeros(ny, nx)                             # per column: the columns of one x run on different threads
     @cols i j nx ny begin
         @inbounds begin
@@ -263,6 +266,7 @@ function align_ptot_vjp!(par, zbar, ubar, Xbar, Bbar, z_col, lnP, lT, Bx, By, Bz
             end
         end
     end
+    fixed && return zbar
     rb = gsum(par, sum(refbar))
     w = gquantile_vjp(par, bottoms, 0.5, rb)
     @inbounds for i in 1:nx, j in 1:ny
@@ -610,7 +614,8 @@ Implicit-function adjoint of the τ-grid solve at (u, c) for the slot cotangent 
 cotangents (X̄ (nt), ū₀ (nt: ln P at k ≤ kc, fixed, and the start state through the weights), z̄rel (kc), B̄) and the solve
 details. (u_start, c_start) is the state the solve started from, where the weights were formed.
 """
-function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false)
+function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false,
+                            fixed_scales = false)
     par = pr.par; nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
     op = tau_newton_ops(pr, u, c; gauss_newton = gauss_newton)
     # the null directions keep the start's value (the solve never moves them; the uniform one the gauge removes): their
@@ -637,6 +642,10 @@ function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, 
     zrelb = -D(p.zrelbar, m.zrelbar)
     Bb = ntuple(i -> -D(p.Bbar[i], m.Bbar[i]), 3)
     wcb = -D(p.Sc, m.Sc); wfb = -D(p.Sf, m.Sf)
+    if fixed_scales                              # fixed layer scales (tp_weights!(scales)): the weights are constants
+        evaluate!(pr, u, c)
+        return Xb, u0b, zrelb, Bb, (its = its, rel = rel, flag = flag[], newton_decrement = dec, null_component = nullb, cnull = cnull)
+    end
     # weights (tp_weights! at the start): wc_m = dzn_m H̄_m², wf_f = H̄_f H̄_f+1 / Δz̄_f, H̄ the layer medians of P/(ρ g),
     # Δz̄ of the face heights, dzn from Δz̄
     evaluate!(pr, u_start, c_start)

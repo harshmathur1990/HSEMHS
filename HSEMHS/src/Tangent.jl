@@ -43,9 +43,16 @@ function _alignment_tangent!(zd,ud,Xd,Bd,ws)
         lpt[I]=log(pressure+mag)
         ld[I]=(pressure*ud[I]+(bx[I]*Bd[1][I]+by[I]*Bd[2][I]+bz[I]*Bd[3][I])/P.MU0)/(pressure+mag)
     end
-    bottoms=vec(copy(lpt[n,:,:]));reference=P.gquantiles(ws.par,[bottoms],0.5)[1]
-    weights=P.gquantile_vjp(ws.par,bottoms,0.5,1.0)
-    rd=P.gsum(ws.par,sum(weights.*vec(ld[n,:,:])))
+    # the reference the recorded solve aligned on: fixed (no tangent), or the median of the bottoms, whose tangent is
+    # that of the middle column(s); the same on every rank, so either branch runs the same collectives everywhere
+    fixed=t.rec.align_ref[]
+    if isfinite(fixed)
+        reference=fixed;rd=0.0
+    else
+        bottoms=vec(copy(lpt[n,:,:]));reference=P.gquantiles(ws.par,[bottoms],0.5)[1]
+        weights=P.gquantile_vjp(ws.par,bottoms,0.5,1.0)
+        rd=P.gsum(ws.par,sum(weights.*vec(ld[n,:,:])))
+    end
     for i in 1:nx,j in 1:ny
         bottom=lpt[n,j,i]
         if bottom<reference

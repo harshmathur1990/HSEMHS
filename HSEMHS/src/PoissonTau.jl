@@ -117,11 +117,15 @@ function hse_tau!(lnP, z, lT, lt, tab, g; mu = 1.0, mass = false, tape = nothing
     return true
 end
 
-"""Shift columns so that P + B²/2μ₀ is equal at one height (the global median bottom total pressure)."""
-function align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g)
+"""
+Shift columns so that P + B²/2μ₀ is equal at one height: `ref` (ln of that total pressure) when finite, else the global
+median bottom total pressure. The median is not differentiable at the scale of a solver step once there are many columns
+(they reorder around it), so an inversion fixes `ref` (`ColumnTauOptions(align_reference)`).
+"""
+function align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g; ref = NaN)
     nt, ny, nx = size(z)
     lpt(k, j, i) = log(exp(lnP[k, j, i]) + (Bx[k, j, i]^2 + By[k, j, i]^2 + Bz[k, j, i]^2) / (2MU0))
-    ref = gquantiles(par, [Float64[lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]], 0.5)[1]
+    isfinite(ref) || (ref = gquantiles(par, [Float64[lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]], 0.5)[1])
     nbelow = Threads.Atomic{Int}(0)
     @cols i j nx ny begin
         begin
@@ -202,8 +206,10 @@ Column HSE in τ for every owned column, aligned and gauged; `mu` = cos θ of th
 nfailed is the global number of columns whose pressure left the EOS table, nbad the global number of non-finite ln P;
 when nbad > 0 the alignment and gauge are skipped (they would spread the NaNs) and every rank returns the same values,
 so callers decide collectively. `mass = true`: lt is log10 m (along the line of sight), gauged on the τ computed from it.
+`align_reference`: ln of the total pressure the columns are aligned on (`align_ptot!`), NaN for the median of this solve.
 """
-function column_hse_tau(par, lt, lT, Bx, By, Bz, tab, g; align = "ptot", progress = false, mu = 1.0, mass = false, rec = nothing)
+function column_hse_tau(par, lt, lT, Bx, By, Bz, tab, g; align = "ptot", align_reference = NaN, progress = false, mu = 1.0,
+                        mass = false, rec = nothing)
     nt, ny, nx = size(lT)
     lnP = zeros(nt, ny, nx); z = zeros(nt, ny, nx)
     nfail = Threads.Atomic{Int}(0)
@@ -215,7 +221,8 @@ function column_hse_tau(par, lt, lT, Bx, By, Bz, tab, g; align = "ptot", progres
     nbad = gcount(par, count(!isfinite, lnP))
     nbad > 0 && return lnP, z, nfailed, NaN, 0, nbad
     rec === nothing || (rec.z_col .= z)                                # per-column heights before alignment and gauge
-    Pt, nb = align == "ptot" ? align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g) : (NaN, 0)
+    rec === nothing || (rec.align_ref[] = align_reference)             # the fixed reference the derivatives hold, or NaN
+    Pt, nb = align == "ptot" ? align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g; ref = align_reference) : (NaN, 0)
     rec === nothing || (rec.z_al .= z)                                # aligned heights before the gauge
     gauge!(par, z, lt, mass ? logtau_mass(lT, lnP, lt, tab) : nothing)
     return lnP, z, nfailed, Pt, nb, 0
@@ -1083,11 +1090,20 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
 end
 
 """Weights of Φ (wc, wf: H̄² per volume) and the regularisation ereg from the evaluated state of `pr` (in a solve: the
-start, fixed for the whole solve). Returns (H̄, Δz̄ per face, total weight)."""
-function tp_weights!(pr::TP, g, dx)
+start, fixed for the whole solve). H̄ and Δz̄ are the layer medians of P/(ρ g) and of the face heights' differences, or
+`scales` = (H = H̄, dz = Δz̄) when given: the medians are not differentiable at the scale of a solver step once there are
+many columns, so a solve that is differentiated across trials fixes them (`set_layer_scales!`). Returns (H̄, Δz̄ per face,
+total weight)."""
+function tp_weights!(pr::TP, g, dx; scales = nothing)
     par = pr.par; kc, n1, nt, ny = pr.kc, pr.n1, pr.nt, pr.ny
-    Hb = gmedians(par, 1 ./ (g .* pr.q))
-    dzf = gmedians(par, pr.z[kc:nt-1, :, :] .- pr.z[kc+1:nt, :, :])
+    if scales === nothing
+        Hb = gmedians(par, 1 ./ (g .* pr.q))
+        dzf = gmedians(par, pr.z[kc:nt-1, :, :] .- pr.z[kc+1:nt, :, :])
+    else
+        length(scales.H) == n1 && length(scales.dz) == n1 - 1 ||
+            H.invalid("layer scales of $(length(scales.H)) layers for a problem of $n1 (cut level or axis changed)")
+        Hb = copy(scales.H); dzf = copy(scales.dz)
+    end
     dzn = [m == 1 ? dzf[1] / 2 : m == n1 ? dzf[end] / 2 : (dzf[m-1] + dzf[m]) / 2 for m in 1:n1]
     pr.wc = dzn .* Hb .^ 2
     pr.wf = [Hb[f] * Hb[f+1] / dzf[f] for f in 1:n1-1]
@@ -1302,7 +1318,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    stop = :phi, gn_tol = 1e-3, gn_consec = 2, balance = :vertical, lm = :alpha, forcing = :fixed,
                    cg_cap = 200, eta_min = 0.005, eta_max = 0.1, precond = :fourier, klow = 8,
                    damping = :reg, cap_frac = 0.5, mlm_min = 0.01, weights = nothing, qualify = true, qual_tol = 1e-2,
-                   qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0)
+                   qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
+                   layer_scales = nothing)
     nt, ny, nx = size(lT); NX = par.NX
     sw = precond == :switch; nsw = 0                 # nsw: the step after which :switch changed to column blocks
     pr, c = tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = logtau_cut, S = S, mu = mu, slant = slant,
@@ -1325,7 +1342,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                 work = WORK0, phi_floor = NaN, roundoff = :none)
         return u, copy(z0), NaN, NaN, 0, kc, info
     end
-    Hb, dzf, Wtot = tp_weights!(pr, g, dx)
+    Hb, dzf, Wtot = tp_weights!(pr, g, dx; scales = layer_scales)
     if weights !== nothing                           # the objective of another solve (same cube, grid and cut)
         check_weights(weights, n1, kc, NX, ny)
         pr.wc = copy(weights.wc); pr.wf = copy(weights.wf); pr.ereg = copy(weights.ereg)
@@ -1334,7 +1351,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         pr.wc .*= horiz_weight
         Wtot = (2 * sum(pr.wc) + sum(pr.wf)) * ny * NX
     end
-    wts = (wc = copy(pr.wc), wf = copy(pr.wf), ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny)
+    wts = (wc = copy(pr.wc), wf = copy(pr.wf), ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
     k0 = argmin(abs.(lt .- (mass ? 1.5 : 0.0)))              # a level near τ = 1 (mass axis: τ is not on it; log10 m ≈ 1.5)
     zlab = mass ? @sprintf("z(log m=%.2f)", lt[k0]) : "z(τ=1)"; axlab = mass ? "log10 m" : "log10 τ"
     zq() = gquantiles(par, pr.z[k0, :, :], [0.01, 0.5, 0.99]) ./ 1e3

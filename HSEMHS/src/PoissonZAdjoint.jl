@@ -126,7 +126,7 @@ returned state u, returns (X̄R, L̄x, L̄y, L̄z, ū0) — the cotangents of ln
 (through the weights' median columns and the anchor constraint) — and the CG outcome. `gauss_newton = true` replaces
 the Hessian by its Gauss–Newton part.
 """
-function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false)
+function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false, fixed_scales = false)
     par = pr.par; n, ny, nx = pr.n, pr.ny, pr.nx
     op = newton_ops(pr, u; gauss_newton = gauss_newton)
     c = op.c; cc = op.cc
@@ -148,6 +148,8 @@ function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, ga
     d(i) = (p[i] .- m[i]) ./ (2ε)
     Xb = -d(1); Lxb = -d(2); Lyb = -d(3); Lzb = -d(4); wcb = -d(5); wfb = -d(6)
     eos!(pr, pr.q, pr.qd, pr.ex, u)
+    # fixed layer scales (`zprob(layer_scales)`): the weights are constants, so only the anchor reaches the start
+    fixed_scales && return Xb, Lxb, Lyb, Lzb, κ .* c, (its = its, rel = rel, flag = flag[], kappa = κ, newton_decrement = dec)
     # weights: wc_k = w_k H̄_k², wf_f = h_f H̄_f H̄_f+1 with H̄ the layer medians of P/(ρ g) at the start
     qq = similar(u0); rX = similar(u0); rY = similar(u0)
     Threads.@threads for idx in eachindex(u0)

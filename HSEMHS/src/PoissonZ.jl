@@ -292,9 +292,12 @@ end
 """
 The problem `solve_pressure` minimises, at its start P0: (pr, u0, Wtot, kc, zr) with pr::Prob (weights from the start's
 layer-median scale heights; pr.q, pr.qd, pr.ex are buffers for the state), u0 = ln P0 on the solved levels kc:nz, the
-total weight and the solved heights zr. Shared by the solve and its adjoint.
+total weight, the solved heights zr and the layer scale heights H̄ of the weights. Shared by the solve and its adjoint.
+`layer_scales` = (H = H̄,) fixes H̄ instead of the layer medians, which are not differentiable at the scale of a solver
+step once there are many columns (`set_layer_scales!`).
 """
-function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothing, anchor_w = 1.0, S = nothing)
+function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothing, anchor_w = 1.0, S = nothing,
+               layer_scales = nothing)
     nz, ny, nx = size(P0); NX = par.NX
     kc = findfirst(<=(zcut), z)
     kc === nothing && H.invalid("z_cut = $zcut m lies below the grid")
@@ -310,7 +313,12 @@ function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothi
     Threads.@threads for idx in eachindex(u)
         lr, _, _ = H.lnrho_dY(tab, lT[idx], u[idx]); qq[idx] = 1 / (g * exp(lr - u[idx]))
     end
-    Hl = gmedians(par, qq)                                        # layer median scale height H̄
+    if layer_scales === nothing
+        Hl = gmedians(par, qq)                                    # layer median scale height H̄
+    else
+        length(layer_scales.H) == n || H.invalid("layer scales of $(length(layer_scales.H)) layers for a problem of $n (z_cut or axis changed)")
+        Hl = copy(layer_scales.H)
+    end
     Hf = sqrt.(Hl[1:end-1] .* Hl[2:end])
     wc = w .* Hl .^ 2; wf = h .* Hf .^ 2
     Ncol = ny * NX
@@ -333,7 +341,7 @@ function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothi
               Lx[R, :, :], Ly[R, :, :], Lz[R, :, :], q, qd, ex,
               similar(u), similar(u), similar(u), similar(u), zeros(n - 1, ny, nx), sx2, sy2, zeros(n), zeros(n - 1))
 
-    return pr, u0, Wtot, kc, zr
+    return pr, u0, Wtot, kc, zr, Hl
 end
 
 """
@@ -352,8 +360,9 @@ with √(Φ₀/W) ≤ rms_atol as converged in zero steps.
 """
 function solve_pressure(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, maxouter = 30, rtol = 1e-4, anchor = nothing,
                         anchor_w = 1.0, cg_tol = 1e-3, cg_maxit = 80, n_consec = 3, logf = s -> nothing, S = nothing,
-                        rms_atol = 0.0, stationarity = true, polish = 0)
-    pr, u0, Wtot, kc, zr = zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut = zcut, anchor = anchor, anchor_w = anchor_w, S = S)
+                        rms_atol = 0.0, stationarity = true, polish = 0, layer_scales = nothing)
+    pr, u0, Wtot, kc, zr, Hl = zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut = zcut, anchor = anchor,
+                                     anchor_w = anchor_w, S = S, layer_scales = layer_scales)
     nz, ny, nx = size(P0); NX = par.NX; R = kc:nz; n = length(R)
     u = copy(u0); q = pr.q; qd = pr.qd; ex = pr.ex
     Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
@@ -439,7 +448,7 @@ function solve_pressure(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, maxou
     cont_bad = gcount(par, count(!isfinite, @view Pfull[1:kc-1, :, :]))
     return (P = Pfull, Φ0 = Φ0, Φ = Φ, steps = steps, kc = kc, u0 = u0, u = u, reason = reason, gn_decrement = gnd,
             grad_norm = gn, cg_its = sits, cg_rel = srel, rms0 = sqrt(Φ0 / Wtot), rms = sqrt(Φ / Wtot),
-            phi0_zero = phi0_zero, cont_bad = cont_bad, polish_steps = psteps, polish_decrement = pdec)
+            phi0_zero = phi0_zero, cont_bad = cont_bad, polish_steps = psteps, polish_decrement = pdec, H = Hl)
 end
 
 """ρ, τ₅₀₀ (exp_tail top closure) and z(τ₅₀₀ = 1) for every column of (ln T, P) on the height grid z (top first)."""
