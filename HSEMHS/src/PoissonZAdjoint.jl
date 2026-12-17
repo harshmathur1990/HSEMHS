@@ -183,15 +183,15 @@ function gquantile_w(par, vals::Vector{Float64}, qbar::Float64)
     h = (N - 1) * 0.5 + 1
     k1 = clamp(floor(Int, h), 1, max(1, N)); k2 = min(k1 + 1, max(1, N))
     a = Slab.gkth(par, [vals], [k1])[1]; b = Slab.gkth(par, [vals], [k2])[1]
-    wa = 1 - (h - k1); wb = h - k1
-    a == b && (wa += wb; wb = 0.0)
+    # one assignment each (the comprehension below captures them): a tie of the two order statistics takes both weights
+    wa = a == b ? (1 - (h - k1)) + (h - k1) : 1 - (h - k1); wb = a == b ? 0.0 : h - k1
     na = gsum(par, Float64(count(==(a), vals))); nb = b == a ? 1.0 : gsum(par, Float64(count(==(b), vals)))
     return [v == a ? qbar * wa / na : v == b ? qbar * wb / nb : 0.0 for v in vals]
 end
 
-"""Φ at u (sets pr's state to u); Inf outside the table."""
-function phi_at(pr::Prob, u)
-    Rx, Ry, Rz = similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)
+"""Φ at u (sets pr's state to u); Inf outside the table. `R`: the residual buffers (Rx, Ry, Rz), else allocated."""
+function phi_at(pr::Prob, u; R = (similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)))
+    Rx, Ry, Rz = R
     eos!(pr, pr.q, pr.qd, pr.ex, u) == 0 || return Inf
     resid!(pr, Rx, Ry, Rz, u, pr.q, pr.ex)
     return phi(pr, Rx, Ry, Rz)
@@ -204,8 +204,9 @@ fixed) and H the exact Hessian of Φ (central differences of G; `gauss_newton` i
 function newton_ops(pr::Prob, u; gauss_newton = false)
     par = pr.par; n, ny, nx = pr.n, pr.ny, pr.nx
     c = Float64.(pr.anc); cc = gsum(par, sum(c))
-    proj!(v) = (a = gsum(par, sum(c .* v)) / cc; v .-= a .* c; v)
-    Gp = similar(u); Gm = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
+    proj!(v) = (a = gsum(par, dot(c, v)) / cc; v .-= a .* c; v)
+    # the buffers of every product: the shifted state, the gradients, the residuals and the preconditioner's input
+    Gp = similar(u); Gm = similar(u); ut = similar(u); rt = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
     scale = max(gmax(par, maximum(abs, u)), 1.0)
     function hv!(out, v)
         vm = gmax(par, maximum(abs, v)); vm == 0 && return fill!(out, 0.0)
@@ -213,13 +214,14 @@ function newton_ops(pr::Prob, u; gauss_newton = false)
             eos!(pr, pr.q, pr.qd, pr.ex, u); return gnop!(pr, out, v)
         end
         ε = 1e-7 * scale / vm
-        gradphi!(Gp, pr, u .+ ε .* v, Rx, Ry, Rz); gradphi!(Gm, pr, u .- ε .* v, Rx, Ry, Rz)
+        ut .= u .+ ε .* v; gradphi!(Gp, pr, ut, Rx, Ry, Rz)
+        ut .= u .- ε .* v; gradphi!(Gm, pr, ut, Rx, Ry, Rz)
         @. out = (Gp - Gm) / (2ε)
         return out
     end
     Hop!(_, out, v) = proj!(hv!(out, v))
     eos!(pr, pr.q, pr.qd, pr.ex, u); setprec!(pr)
-    Mop!(_, out, r) = (Minv!(pr, out, proj!(copy(r))); proj!(out))
+    Mop!(_, out, r) = (Minv!(pr, out, proj!(copyto!(rt, r))); proj!(out))
     return (Hop! = Hop!, Mop! = Mop!, hv! = hv!, proj! = proj!, c = c, cc = cc)
 end
 
@@ -234,7 +236,7 @@ function newton_polish!(pr::Prob, u, u0; steps = 5, cg_tol = 1e-10, cg_maxit = 1
     par = pr.par
     c = Float64.(pr.anc); cc = gsum(par, sum(c))
     u .+= gsum(par, sum(c .* (u0 .- u))) / cc                   # restore the anchor mean
-    G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)
+    G = similar(u); ut = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)
     dec = NaN; taken = 0
     for it in 1:steps
         op = newton_ops(pr, u)
@@ -245,7 +247,7 @@ function newton_polish!(pr::Prob, u, u0; steps = 5, cg_tol = 1e-10, cg_maxit = 1
         dec = -gdot(par, G, δ) / (2Φ)
         (isfinite(dec) && dec > 0) || break
         α = 1.0
-        while α > 1e-4 && !(phi_at(pr, u .+ α .* δ) < Φ)
+        while α > 1e-4 && !(phi_at(pr, (ut .= u .+ α .* δ); R = (Rx, Ry, Rz)) < Φ)
             α /= 2
         end
         α > 1e-4 || break

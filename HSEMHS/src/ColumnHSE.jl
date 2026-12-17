@@ -84,6 +84,18 @@ function rk4_adaptive(eos, za, Xa, zb, Xb, zs, ze, u, m, o::HSEOpts)
 end
 
 """
+Interval of `hse_column!` between nodes ka, kb, from zs to z[kb]; uin = u[src] (0: ln P_ref). Writes u[kb], m[kb] and
+returns its column flags, its substeps and whether it stayed in the EOS table.
+"""
+@inline function hse_step!(u, m, X, z, eos, o, tape, ka, kb, zs, uin, min, src)
+    u1, m1, nu, f, st = rk4_adaptive(eos, z[ka], X[ka], z[kb], X[kb], zs, z[kb], uin, min, o)
+    tape === nothing || record!(tape, ka, kb, zs, src, nu)
+    st & EOS_OUT_OF_ENVELOPE != 0 && return f | COL_EOS_FAIL, nu, false
+    u[kb] = u1; m[kb] = m1
+    return f, nu, true
+end
+
+"""
     hse_column!(u, m, X, z, eos, o) -> (column_flags, max_substeps, anchor_k)
 
 Integrate one column (X = ln T, z top-first). `u` and `m` receive ln P and the raw column
@@ -96,44 +108,43 @@ function hse_column!(u::AbstractVector, m::AbstractVector, X::AbstractVector, z:
     nmax = 0
     lp = log(o.P_ref)
     tape === nothing || empty!(tape)
-    function step!(ka, kb, zs, uin, min, src = ka)   # interval between nodes ka, kb, from zs to z[kb]; uin = u[src] (0: ln P_ref)
-        u1, m1, nu, f, st = rk4_adaptive(eos, z[ka], X[ka], z[kb], X[kb], zs, z[kb], uin, min, o)
-        tape === nothing || record!(tape, ka, kb, zs, src, nu)
-        fl |= f
-        nmax = max(nmax, nu)
-        if st & EOS_OUT_OF_ENVELOPE != 0
-            fl |= COL_EOS_FAIL
-            return false
-        end
-        u[kb] = u1; m[kb] = m1
-        return true
-    end
+    # each interval by `hse_step!`, a function (a closure's captured variables would be boxed: an allocation per interval)
     if o.anchor == :bottom
         u[NZ] = lp; m[NZ] = 0.0
         for k in NZ-1:-1:1
-            step!(k + 1, k, z[k+1], u[k+1], m[k+1]) || break
+            f, nu, ok = hse_step!(u, m, X, z, eos, o, tape, k + 1, k, z[k+1], u[k+1], m[k+1], k + 1)
+            fl |= f; nmax = max(nmax, nu)
+            ok || break
         end
         ak = NZ
     elseif o.anchor == :top
         u[1] = lp; m[1] = 0.0
         for k in 2:NZ
-            step!(k - 1, k, z[k-1], u[k-1], m[k-1]) || break
+            f, nu, ok = hse_step!(u, m, X, z, eos, o, tape, k - 1, k, z[k-1], u[k-1], m[k-1], k - 1)
+            fl |= f; nmax = max(nmax, nu)
+            ok || break
         end
         ak = 1
     elseif o.anchor == :height
         (z[NZ] <= o.z_ref <= z[1]) || invalid("z_ref = $(o.z_ref) m is outside the grid")
         kr = findlast(k -> z[k] >= o.z_ref, 1:NZ)
         kr == NZ && (kr = NZ - 1)
-        ok = step!(kr + 1, kr, o.z_ref, lp, 0.0, 0)               # up to node kr
+        f, nu, ok = hse_step!(u, m, X, z, eos, o, tape, kr + 1, kr, o.z_ref, lp, 0.0, 0)   # up to node kr
+        fl |= f; nmax = max(nmax, nu)
         if ok
             for k in kr-1:-1:1
-                step!(k + 1, k, z[k+1], u[k+1], m[k+1]) || break
+                f, nu, ok1 = hse_step!(u, m, X, z, eos, o, tape, k + 1, k, z[k+1], u[k+1], m[k+1], k + 1)
+                fl |= f; nmax = max(nmax, nu)
+                ok1 || break
             end
         end
-        ok2 = step!(kr, kr + 1, o.z_ref, lp, 0.0, 0)               # down to node kr+1
+        f, nu, ok2 = hse_step!(u, m, X, z, eos, o, tape, kr, kr + 1, o.z_ref, lp, 0.0, 0)   # down to node kr+1
+        fl |= f; nmax = max(nmax, nu)
         if ok2
             for k in kr+2:NZ
-                step!(k - 1, k, z[k-1], u[k-1], m[k-1]) || break
+                f, nu, ok1 = hse_step!(u, m, X, z, eos, o, tape, k - 1, k, z[k-1], u[k-1], m[k-1], k - 1)
+                fl |= f; nmax = max(nmax, nu)
+                ok1 || break
             end
         end
         ak = 0

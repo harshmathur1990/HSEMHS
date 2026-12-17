@@ -69,11 +69,11 @@ and dz = −μ m/ρ d ln m.
 function hse_tau!(lnP, z, lT, lt, tab, g; mu = 1.0, mass = false, tape = nothing)
     nt = length(lt)
     tape === nothing || empty!(tape)
-    τ = exp.(LN10 .* lt)
-    lp = mass ? log(mu * g * τ[1]) : log(1e2)
+    τ1 = exp(LN10 * lt[1])
+    lp = mass ? log(mu * g * τ1) : log(1e2)
     for _ in 1:(mass ? 0 : 200)                                    # top: P = g τ ρ/χ (κ constant above the top level)
         q, χ = q_chi(tab, lT[1], lp)
-        new = log(mu * g * τ[1] * q / χ) + lp
+        new = log(mu * g * τ1 * q / χ) + lp
         abs(new - lp) < 1e-10 && break
         lp = 0.5 * lp + 0.5 * new
     end
@@ -125,45 +125,47 @@ median bottom total pressure. The median is not differentiable at the scale of a
 function align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g; ref = NaN)
     nt, ny, nx = size(z)
     lpt(k, j, i) = log(exp(lnP[k, j, i]) + (Bx[k, j, i]^2 + By[k, j, i]^2 + Bz[k, j, i]^2) / (2MU0))
-    isfinite(ref) || (ref = gquantiles(par, [Float64[lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]], 0.5)[1])
+    # one assignment: the threaded loop captures it (a reassigned captured variable is boxed, allocating at every use)
+    lref = isfinite(ref) ? ref : gquantiles(par, [Float64[lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]], 0.5)[1]
     nbelow = Threads.Atomic{Int}(0)
     @cols i j nx ny begin
         begin
-            if lpt(nt, j, i) < ref                                 # reference below the column: hydrostatic extrapolation
+            if lpt(nt, j, i) < lref                                # reference below the column: hydrostatic extrapolation
                 q, _ = q_chi(tab, lT[nt, j, i], lnP[nt, j, i])
-                zr = z[nt, j, i] - (ref - lpt(nt, j, i)) / (g * q)
+                zr = z[nt, j, i] - (lref - lpt(nt, j, i)) / (g * q)
                 Threads.atomic_add!(nbelow, 1)
             else
                 k = nt
-                while k > 1 && lpt(k - 1, j, i) >= ref
+                while k > 1 && lpt(k - 1, j, i) >= lref
                     k -= 1
                 end
                 zr = k == 1 ? z[1, j, i] :
-                     z[k-1, j, i] + (z[k, j, i] - z[k-1, j, i]) * (ref - lpt(k - 1, j, i)) / (lpt(k, j, i) - lpt(k - 1, j, i))
+                     z[k-1, j, i] + (z[k, j, i] - z[k-1, j, i]) * (lref - lpt(k - 1, j, i)) / (lpt(k, j, i) - lpt(k - 1, j, i))
             end
             @views z[:, j, i] .-= zr
         end
     end
-    return exp(ref), gcount(par, nbelow[])
+    return exp(lref), gcount(par, nbelow[])
 end
 
 """
 log10 τ₅₀₀ (nt, ny, nx) on the mass axis `lm` from (ln T, ln P): dτ = (χ/ρ) m d ln m (trapezoid, as the heights), with
 χ/ρ constant above the top level, τ₁ = (χ/ρ)₁ m₁, the closure of the τ axis. τ counts along the same line as m.
 """
-function logtau_mass(lT, lnP, lm, tab)
+logtau_mass(lT, lnP, lm, tab) = logtau_mass!(zeros(size(lT)), lT, lnP, lm, tab)
+
+"""`logtau_mass` into `out` (nt, ny, nx)."""
+function logtau_mass!(out, lT, lnP, lm, tab)
     nt, ny, nx = size(lT)
-    out = zeros(nt, ny, nx)
-    lnm = LN10 .* lm
     @cols i j nx ny begin
         @inbounds begin
             r, _, c, _ = H.state(tab, lT[1, j, i], lnP[1, j, i])
-            f = exp(c - r + lnm[1]); τ = f
+            f = exp(c - r + LN10 * lm[1]); τ = f
             out[1, j, i] = log10(τ)
             for k in 2:nt
                 r, _, c, _ = H.state(tab, lT[k, j, i], lnP[k, j, i])
-                fn = exp(c - r + lnm[k])
-                τ += (lnm[k] - lnm[k-1]) / 2 * (f + fn); f = fn
+                fn = exp(c - r + LN10 * lm[k])
+                τ += (LN10 * lm[k] - LN10 * lm[k-1]) / 2 * (f + fn); f = fn
                 out[k, j, i] = log10(τ)
             end
         end
@@ -196,7 +198,7 @@ function hse_columns!(lnP, z, lT, lt, tab, g, mu, mass, tapes, nfail, bar)
             hse_tau!(@view(lnP[:, j, i]), @view(z[:, j, i]), @view(lT[:, j, i]), lt, tab, g; mu = mu, mass = mass,
                      tape = tapes === nothing ? nothing : tapes[j, i]) ||
                 Threads.atomic_add!(nfail, 1)
-            next!(bar)
+            bar === nothing || next!(bar)                # (a disabled bar still allocates per call)
         end
     end
 end
@@ -207,15 +209,15 @@ nfailed is the global number of columns whose pressure left the EOS table, nbad 
 when nbad > 0 the alignment and gauge are skipped (they would spread the NaNs) and every rank returns the same values,
 so callers decide collectively. `mass = true`: lt is log10 m (along the line of sight), gauged on the τ computed from it.
 `align_reference`: ln of the total pressure the columns are aligned on (`align_ptot!`), NaN for the median of this solve.
+`lnP`, `z` (outputs) and `logtau` (scratch, mass axis), all (nt, ny, nx): caller buffers, allocated when not given.
 """
 function column_hse_tau(par, lt, lT, Bx, By, Bz, tab, g; align = "ptot", align_reference = NaN, progress = false, mu = 1.0,
-                        mass = false, rec = nothing)
+                        mass = false, rec = nothing, lnP = zeros(size(lT)), z = zeros(size(lT)), logtau = nothing)
     nt, ny, nx = size(lT)
-    lnP = zeros(nt, ny, nx); z = zeros(nt, ny, nx)
     nfail = Threads.Atomic{Int}(0)
     bar = Progress(nx * ny; desc = "Column HSE, tau grid (this rank's columns) ", dt = 10, output = stdout,
                    enabled = progress)
-    hse_columns!(lnP, z, lT, lt, tab, g, mu, mass, rec === nothing ? nothing : rec.tapes, nfail, bar)
+    hse_columns!(lnP, z, lT, lt, tab, g, mu, mass, rec === nothing ? nothing : rec.tapes, nfail, progress ? bar : nothing)
     finish!(bar)
     nfailed = gcount(par, nfail[])
     nbad = gcount(par, count(!isfinite, lnP))
@@ -224,7 +226,8 @@ function column_hse_tau(par, lt, lT, Bx, By, Bz, tab, g; align = "ptot", align_r
     rec === nothing || (rec.align_ref[] = align_reference)             # the fixed reference the derivatives hold, or NaN
     Pt, nb = align == "ptot" ? align_ptot!(par, z, lnP, lT, Bx, By, Bz, tab, g; ref = align_reference) : (NaN, 0)
     rec === nothing || (rec.z_al .= z)                                # aligned heights before the gauge
-    gauge!(par, z, lt, mass ? logtau_mass(lT, lnP, lt, tab) : nothing)
+    mass && (logtau = logtau_mass!(logtau === nothing ? zeros(size(lT)) : logtau, lT, lnP, lt, tab))
+    gauge!(par, z, lt, mass ? logtau : nothing)
     return lnP, z, nfailed, Pt, nb, 0
 end
 
@@ -825,7 +828,7 @@ end
 function Minv!(pr::TP, out, r)
     pr.prec == :block && return block_solve!(out, pr.blk, r)
     if pr.prec == :hybrid
-        b = block_solve!(similar(out), pr.blk, r)
+        b = block_solve!(buf(pr, :minv_block, size(out)...), pr.blk, r)
         fourier_minv!(pr, out, r)
         out .+= b
         return out
@@ -1096,14 +1099,11 @@ many columns, so a solve that is differentiated across trials fixes them (`set_l
 total weight)."""
 function tp_weights!(pr::TP, g, dx; scales = nothing)
     par = pr.par; kc, n1, nt, ny = pr.kc, pr.n1, pr.nt, pr.ny
-    if scales === nothing
-        Hb = gmedians(par, 1 ./ (g .* pr.q))
-        dzf = gmedians(par, pr.z[kc:nt-1, :, :] .- pr.z[kc+1:nt, :, :])
-    else
-        length(scales.H) == n1 && length(scales.dz) == n1 - 1 ||
-            H.invalid("layer scales of $(length(scales.H)) layers for a problem of $n1 (cut level or axis changed)")
-        Hb = copy(scales.H); dzf = copy(scales.dz)
-    end
+    scales === nothing || length(scales.H) == n1 && length(scales.dz) == n1 - 1 ||
+        H.invalid("layer scales of $(length(scales.H)) layers for a problem of $n1 (cut level or axis changed)")
+    # one assignment each: the comprehensions below capture them
+    Hb = scales === nothing ? gmedians(par, 1 ./ (g .* pr.q)) : copy(scales.H)
+    dzf = scales === nothing ? gmedians(par, pr.z[kc:nt-1, :, :] .- pr.z[kc+1:nt, :, :]) : copy(scales.dz)
     dzn = [m == 1 ? dzf[1] / 2 : m == n1 ? dzf[end] / 2 : (dzf[m-1] + dzf[m]) / 2 for m in 1:n1]
     pr.wc = dzn .* Hb .^ 2
     pr.wf = [Hb[f] * Hb[f+1] / dzf[f] for f in 1:n1-1]

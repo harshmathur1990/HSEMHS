@@ -43,10 +43,11 @@ end
     return k, k * rX, k * (rY - 1)
 end
 
-"""Adjoint of `rk4_seg`'s u for the cotangent ū of its output: returns (ū of the input, X̄a, X̄b)."""
-function rk4_seg_vjp(eos, za, Xa, zb, Xb, zs, ze, u0, n::Int, g, ub)
+"""Adjoint of `rk4_seg`'s u for the cotangent ū of its output: returns (ū of the input, X̄a, X̄b). `us`: scratch for the
+substep states (resized to n), allocated when not given."""
+function rk4_seg_vjp(eos, za, Xa, zb, Xb, zs, ze, u0, n::Int, g, ub; us = Vector{Float64}(undef, n))
     h = (ze - zs) / n
-    us = zeros(n)                                       # u at the start of each substep (forward pass)
+    resize!(us, n)                                      # u at the start of each substep (forward pass)
     u = u0
     @inbounds for s in 0:n-1
         us[s+1] = u
@@ -84,23 +85,25 @@ function rk4_seg_vjp(eos, za, Xa, zb, Xb, zs, ze, u0, n::Int, g, ub)
 end
 
 """
-    hse_column_vjp!(Xbar, ubar, X, z, eos, o, tape) -> Xbar
+    hse_column_vjp!(Xbar, ubar, X, z, eos, o, tape; u = nothing, buf = nothing) -> Xbar
 
 Adjoint of `hse_column_replay!` for the cotangent ū of ln P: adds ∂ℓ/∂(ln T) to `Xbar` (ln P_ref is a constant). `u`, the
-column's ln P from the recorded solve (identical to the replay's), saves the replay.
+column's ln P from the recorded solve (identical to the replay's), saves the replay. `buf`: scratch (two vectors, reused
+across columns), else allocated.
 """
 function hse_column_vjp!(Xbar::AbstractVector, ubar::AbstractVector, X::AbstractVector, z::AbstractVector, eos, o::HSEOpts,
-                         tape::RK4Tape; u = nothing)
+                         tape::RK4Tape; u = nothing, buf = nothing)
     NZ = length(z)
     u === nothing && (u = fill(NaN, NZ); hse_column_replay!(u, X, z, eos, o, tape))   # given: the recorded column's ln P
     lp = log(o.P_ref)
-    ub = collect(Float64, ubar)
+    ub, us = buf === nothing ? (Float64[], Float64[]) : buf
+    copyto!(resize!(ub, NZ), ubar)
     @inbounds for e in reverse(eachindex(tape.ka))
         ka = tape.ka[e]; kb = tape.kb[e]; src = tape.src[e]
         b = ub[kb]; ub[kb] = 0.0
         b == 0 && continue
         uin, Xab, Xbb = rk4_seg_vjp(eos, z[ka], X[ka], z[kb], X[kb], tape.zs[e], z[kb], src == 0 ? lp : u[src],
-                                    Int(tape.n[e]), o.g, b)
+                                    Int(tape.n[e]), o.g, b; us = us)
         Xbar[ka] += Xab; Xbar[kb] += Xbb
         src == 0 || (ub[src] += uin)
     end

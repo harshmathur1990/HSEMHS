@@ -30,6 +30,7 @@ struct Prob
     tx::Array{Float64,3}; ty::Array{Float64,3}; jx::Array{Float64,3}; jy::Array{Float64,3}; jz::Array{Float64,3}
     sx2::Vector{Float64}; sy2::Vector{Float64}
     cdiag::Vector{Float64}; coff::Vector{Float64}
+    part::Matrix{Float64}                                         # (ny, nx) per-column partial sums of phi and Aop!
 end
 
 """np.gradient-type ∂/∂z on a (z, y, x) array, z top first (local: columns are complete on every rank)."""
@@ -74,7 +75,7 @@ function resid!(pr::Prob, Rx, Ry, Rz, u, q, ex)
 end
 
 function phi(pr::Prob, Rx, Ry, Rz)
-    part = zeros(pr.ny, pr.nx); wc = pr.wc; wf = pr.wf
+    part = pr.part; wc = pr.wc; wf = pr.wf
     @cols i j pr.nx pr.ny begin
         a = 0.0
         @inbounds begin
@@ -120,7 +121,7 @@ end
 """out = (Jᵀ W J + damping + anchor) v."""
 function Aop!(pr::Prob, out, v)
     sddx!(pr.jx, v, pr.dx, pr.par); sddy!(pr.jy, v, pr.dy)
-    part = zeros(pr.ny, pr.nx)                                   # anchor: Σ v over the anchor cells, per x slice
+    part = pr.part                                               # anchor: Σ v over the anchor cells, per x slice
     @cols i j pr.nx pr.ny begin
         sa = 0.0
         @inbounds begin
@@ -205,9 +206,9 @@ end
 
 """Threaded element-wise update: outs[m][I] = f(outs..., ins...)[m] (CG vector updates; plain broadcasts run serially)."""
 function tbcast!(f, outs, ins...)
-    N = length(outs[1])
-    Threads.@threads for c in collect(Iterators.partition(1:N, cld(N, 4 * Threads.nthreads())))
-        @inbounds for I in c
+    N = length(outs[1]); len = max(1, cld(N, 4 * Threads.nthreads()))
+    Threads.@threads for c0 in 1:len:N                 # the chunks of Iterators.partition(1:N, len), not collected
+        @inbounds for I in c0:min(c0 + len - 1, N)
             y = f(map(o -> o[I], outs)..., map(a -> a[I], ins)...)
             for m in eachindex(outs)
                 outs[m][I] = y[m]
@@ -234,28 +235,30 @@ function pcg!(Aop!, Minv!, par, pr, xs, b; tol = 1e-3, maxit = 80, x0 = false, c
     nb = gnorm(par, b)
     nb == 0 && (fill!(xs, 0.0); setf(:zero_rhs); return 0, 0.0)
     zv = similar(b); p = similar(b); Ap = similar(b)
-    na = 0; nm = 0
-    tally() = (cnt === nothing || (cnt[1] += na; cnt[2] += nm); nothing)
+    # the operator and preconditioner counts: Refs, since closures capture them (a reassigned captured Int is boxed, an
+    # allocation per update)
+    na = Ref(0); nm = Ref(0); red = zeros(2)
+    tally() = (cnt === nothing || (cnt[1] += na[]; cnt[2] += nm[]); nothing)
     function abnormal(f)                              # true residual of the returned (last good) xs
         setf(f)
-        Aop!(pr, Ap, xs); na += 1
+        Aop!(pr, Ap, xs); na[] += 1
         t = gnorm(par, b .- Ap) / nb
         tally()
         return isfinite(t) ? t : Inf
     end
     if x0
-        Aop!(pr, Ap, xs); r = b .- Ap; na += 1
+        Aop!(pr, Ap, xs); r = b .- Ap; na[] += 1
     else
         fill!(xs, 0.0); r = copy(b)
     end
     rel = gnorm(par, r) / nb; it = 0
     isfinite(rel) || (setf(:nonfinite_start); tally(); return 0, Inf)
     rel < tol && (setf(:start_within_tol); tally(); return 0, rel)
-    Minv!(pr, zv, r); nm += 1; p .= zv; rz = gdot(par, r, zv)
+    Minv!(pr, zv, r); nm[] += 1; p .= zv; rz = gdot(par, r, zv)
     (isfinite(rz) && rz > 0) || return 0, abnormal(:breakdown_rz)
     setf(:maxit)
     for outer it in 1:maxit
-        Aop!(pr, Ap, p); na += 1
+        Aop!(pr, Ap, p); na[] += 1
         pAp = gdot(par, p, Ap)
         (isfinite(pAp) && pAp > 0) || return it - 1, abnormal(:breakdown_pAp)
         αc = rz / pAp
@@ -264,12 +267,13 @@ function pcg!(Aop!, Minv!, par, pr, xs, b; tol = 1e-3, maxit = 80, x0 = false, c
             tbcast!((zz, pp, x) -> (x + a * pp,), (zv,), p, xs)
             tbcast!((ap, rr) -> (rr - a * ap,), (Ap,), r)
         end
-        rs = gsum(par, [dot(Ap, Ap), Float64(count(!isfinite, zv))])   # one reduction: ‖r‖² and the non-finite x
+        red[1] = dot(Ap, Ap); red[2] = count(!isfinite, zv)
+        rs = gsum!(par, red)                          # one reduction: ‖r‖² and the non-finite x
         reln = sqrt(rs[1]) / nb
         (isfinite(reln) && rs[2] == 0) || return it - 1, abnormal(:nonfinite_update)
         tbcast!((x, rr, zz, ap) -> (zz, ap), (xs, r), zv, Ap); rel = reln
         rel < tol && (setf(:converged); break)
-        Minv!(pr, zv, r); nm += 1; rz2 = gdot(par, r, zv)
+        Minv!(pr, zv, r); nm[] += 1; rz2 = gdot(par, r, zv)
         (isfinite(rz2) && rz2 > 0) || return it, abnormal(:breakdown_rz)
         βc = rz2 / rz; rz = rz2
         let b = βc; tbcast!((pp, z) -> (z + b * pp,), (p,), zv); end
@@ -325,11 +329,8 @@ function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothi
     Wtot = (2 * sum(w) + sum(h)) * Ncol
     κ = 2π / (NX * dx)
     ereg = 1e-2 * κ^2 .* wc
-    if anchor === nothing
-        anc = falses(n, ny, nx); anc[n, :, :] .= true
-    else
-        anc = BitArray(anchor[R, :, :])
-    end
+    # one assignment: the comprehension below captures it
+    anc = anchor === nothing ? (a = falses(n, ny, nx); a[n, :, :] .= true; a) : BitArray(anchor[R, :, :])
     acnt = gsum(par, [Float64(count(@view anc[k, :, :])) for k in 1:n])
     Aanc = anchor_w * wf[end] / h[end]^2 / sum(acnt)
     nyh = ny ÷ 2 + 1
@@ -339,7 +340,8 @@ function zprob(par, tab, g, lnT, Lx, Ly, Lz, P0, z, dx, dy; zcut, anchor = nothi
     (S.nk, S.ny, S.nxl) == (n, ny, nx) || error("solve_pressure: cached SlabFFT has sizes $((S.nk, S.ny, S.nxl)), expected $((n, ny, nx))")
     pr = Prob(par, S, tab, g, n, ny, nx, NX, dx, dy, h, wc, wf, ereg, Aanc, anc, acnt, lT,
               Lx[R, :, :], Ly[R, :, :], Lz[R, :, :], q, qd, ex,
-              similar(u), similar(u), similar(u), similar(u), zeros(n - 1, ny, nx), sx2, sy2, zeros(n), zeros(n - 1))
+              similar(u), similar(u), similar(u), similar(u), zeros(n - 1, ny, nx), sx2, sy2, zeros(n), zeros(n - 1),
+              zeros(ny, nx))
 
     return pr, u0, Wtot, kc, zr, Hl
 end

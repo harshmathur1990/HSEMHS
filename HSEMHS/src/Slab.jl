@@ -11,7 +11,7 @@ using MPI, FFTW, LinearAlgebra, HDF5
 import ..HSEMHS as H
 import ..HSEMHS: ParCtx, init_parallel, ensure_mpi, rank0
 
-export slab_par, slab_check, owned_x, sddx!, sddy!, gsum, gdot, gnorm, gmax, gmin, gcount, gquantiles, gmedians, SlabFFT,
+export slab_par, slab_check, owned_x, sddx!, sddy!, gsum, gsum!, gdot, gnorm, gmax, gmin, gcount, gquantiles, gmedians, SlabFFT,
        fwd!, bwd!, coop_write, rprint, @cols, tmap!, tdot, tsum
 
 """
@@ -71,9 +71,26 @@ end
 """Chunks of the nx·ny columns for `@cols`: (number of chunks, chunk length)."""
 @inline colchunks(nc) = (nch = max(1, min(nc, 8 * Threads.nthreads())); (nch, cld(nc, nch)))
 
+# the column bodies compiled by `compile_body!`, by type
+const COMPILED = Base.IdSet{Any}()
+const COMPILED_LOCK = ReentrantLock()
+
+"""
+Run `compile` (precompile statements for a column body of type K) once per K, on the calling task, before a threaded loop
+first calls the body. Left to the threads, several compile it at once, and Julia 1.12 at times kept the loop calling it
+dynamically, boxing its arguments and the closure at every column for the rest of the session (as `hse_columns!` notes).
+"""
+function compile_body!(compile, ::Type{K}) where {K}
+    @lock COMPILED_LOCK begin
+        K in COMPILED || (compile(); push!(COMPILED, K))
+    end
+    return nothing
+end
+
 """f(i, j) for every column (see `@cols`)."""
 function foreach_col(f::F, nx::Integer, ny::Integer) where {F}
     nc = nx * ny; nch, len = colchunks(nc)
+    Tuple{F} in COMPILED || compile_body!(() -> precompile(f, (Int, Int)), Tuple{F})
     Threads.@threads :dynamic for ch in 1:nch
         for c in (ch-1)*len+1:min(ch * len, nc)
             f((c - 1) ÷ ny + 1, (c - 1) % ny + 1)
@@ -85,6 +102,9 @@ end
 """f(i, j, s) for every column, s = setup() once per chunk (see `@cols`)."""
 function foreach_col(setup::S, f::F, nx::Integer, ny::Integer) where {S,F}
     nc = nx * ny; nch, len = colchunks(nc)
+    Tuple{S,F} in COMPILED ||
+        compile_body!(() -> (precompile(setup, ()); precompile(f, (Int, Int, Core.Compiler.return_type(setup, Tuple{})))),
+                      Tuple{S,F})
     Threads.@threads :dynamic for ch in 1:nch
         sc = setup()
         for c in (ch-1)*len+1:min(ch * len, nc)
@@ -129,6 +149,8 @@ rprint(par::ParCtx, s) = (rank0(par) && (println(s); flush(stdout)); nothing)
 # ---- reductions ----
 gsum(par::ParCtx, x::Real) = par.nranks == 1 ? Float64(x) : MPI.Allreduce(Float64(x), +, par.comm)
 gsum(par::ParCtx, x::AbstractVector{<:Real}) = par.nranks == 1 ? Float64.(x) : MPI.Allreduce(Float64.(x), +, par.comm)
+"""Global sum of `x` in place (no allocation)."""
+gsum!(par::ParCtx, x::Vector{Float64}) = (par.nranks == 1 || MPI.Allreduce!(x, +, par.comm); x)
 gdot(par::ParCtx, a, b) = gsum(par, tdot(a, b))
 gnorm(par::ParCtx, a) = sqrt(gsum(par, tdot(a, a)))
 gmax(par::ParCtx, x::Real) = par.nranks == 1 ? Float64(x) : MPI.Allreduce(Float64(x), max, par.comm)
@@ -151,15 +173,19 @@ function gkth(par::ParCtx, sets::Vector{Vector{Float64}}, ks::Vector{Int})
     Threads.@threads :dynamic for s in 1:ns                  # one set per task: the sorts dominate on one rank
         keys[s] = sort!(Int64[okey(v) for v in sets[s] if isfinite(v)])
     end
+    # lo, hi, mid and c are updated in place (reassigned, the closures here would box them: an allocation per use)
     lo = [isempty(k) ? typemax(Int64) : k[1] for k in keys]; hi = [isempty(k) ? typemin(Int64) : k[end] for k in keys]
     if par.nranks > 1
-        lo = MPI.Allreduce(lo, min, par.comm); hi = MPI.Allreduce(hi, max, par.comm)
+        MPI.Allreduce!(lo, min, par.comm); MPI.Allreduce!(hi, max, par.comm)
     end
+    mid = zeros(Int64, ns); c = zeros(Int64, ns)
     for _ in 1:66
-        all(lo .>= hi) && break
-        mid = [lo[s] < hi[s] ? (lo[s] >> 1) + (hi[s] >> 1) + (lo[s] & hi[s] & 1) : lo[s] for s in 1:ns]  # floor mean, no overflow
-        c = [searchsortedlast(keys[s], mid[s]) for s in 1:ns]     # serial: a task launch per round costs more
-        c = par.nranks > 1 ? MPI.Allreduce(c, +, par.comm) : c
+        all(s -> lo[s] >= hi[s], 1:ns) && break
+        for s in 1:ns                                            # serial: a task launch per round costs more
+            mid[s] = lo[s] < hi[s] ? (lo[s] >> 1) + (hi[s] >> 1) + (lo[s] & hi[s] & 1) : lo[s]   # floor mean, no overflow
+            c[s] = searchsortedlast(keys[s], mid[s])
+        end
+        par.nranks > 1 && MPI.Allreduce!(c, +, par.comm)
         for s in 1:ns
             lo[s] < hi[s] || continue
             c[s] >= ks[s] ? (hi[s] = mid[s]) : (lo[s] = mid[s] + 1)
@@ -193,13 +219,23 @@ function gmedians(par::ParCtx, A::AbstractArray{<:Real,3})
 end
 
 # ---- x halos and derivatives (centred, periodic) ----
-"""The planes just outside the owned x range: (left = global i0 − 1, right = global i1 + 1), each (nk, ny)."""
-function xhalo(par::ParCtx, f::AbstractArray{T,3}) where {T}
+"""
+The planes just outside the owned x range: (left = global i0 − 1, right = global i1 + 1), each (nk, ny). On one rank they
+are views of `f` (periodic). On several, they are received into new arrays, or with `tags` = (a, b, c, d) into the
+context's buffers of those names (`getbuf`: the left and right halos, then the two planes sent), which the next call with
+the same tags overwrites.
+"""
+function xhalo(par::ParCtx, f::AbstractArray{T,3}; tags::Union{Nothing,NTuple{4,Symbol}} = nothing) where {T}
     nk, ny, nx = size(f)
     if par.nranks == 1
-        return f[:, :, nx], f[:, :, 1]
+        return view(f, :, :, nx), view(f, :, :, 1)
     end
-    sendl = f[:, :, 1]; sendr = f[:, :, nx]; left = similar(sendl); right = similar(sendr)
+    if tags === nothing || T !== Float64
+        sendl = f[:, :, 1]; sendr = f[:, :, nx]; left = similar(sendl); right = similar(sendr)
+    else
+        b(t) = reshape(H.getbuf(par, t, nk * ny), nk, ny)
+        left = b(tags[1]); right = b(tags[2]); sendl = copyto!(b(tags[3]), view(f, :, :, 1)); sendr = copyto!(b(tags[4]), view(f, :, :, nx))
+    end
     # send my first plane to the left neighbour (it is their right halo), receive my right halo from the right
     MPI.Sendrecv!(sendl, right, par.comm; dest = par.nbr_xm, sendtag = 1, source = par.nbr_xp, recvtag = 1)
     MPI.Sendrecv!(sendr, left, par.comm; dest = par.nbr_xp, sendtag = 2, source = par.nbr_xm, recvtag = 2)
@@ -207,8 +243,12 @@ function xhalo(par::ParCtx, f::AbstractArray{T,3}) where {T}
 end
 
 function sddx!(o, f, d, par::ParCtx)
+    o === f && H.invalid("sddx!: the output must not be the input (the halos are views of it on one rank)")
+    left, right = xhalo(par, f; tags = (:sddx_left, :sddx_right, :sddx_sendl, :sddx_sendr))
+    return sddx_cols!(o, f, d, left, right)      # a function barrier: the halos are views or arrays
+end
+function sddx_cols!(o, f, d, left, right)
     nk, ny, nx = size(f)
-    left, right = xhalo(par, f)
     @cols i j nx ny begin
         @inbounds for k in 1:nk
             fp = i == nx ? right[k, j] : f[k, j, i+1]; fm = i == 1 ? left[k, j] : f[k, j, i-1]
@@ -245,6 +285,7 @@ mutable struct SlabFFT
     py::Any; ipy::Any; px::Any; ipx::Any   # plans per chunk length: Dict{Int, plan}
     sbuf::Vector{ComplexF64}; rbuf::Vector{ComplexF64}
     scount::Vector{Int}; rcount::Vector{Int}
+    scratch::Dict{Symbol,Any}        # per-chunk buffers of `rowffts!`, one set per transform (made on first use)
 end
 
 """Rows per threaded transform: the work items are (plane, row chunk), so a rank with few planes still uses its threads;
@@ -266,7 +307,7 @@ function SlabFFT(par::ParCtx, nk::Int, ny::Int)
     px = Dict(m => plan_fft(zeros(ComplexF64, m, nx), 2; flags = fl) for m in ls)
     ipx = Dict(m => plan_ifft(zeros(ComplexF64, m, nx), 2; flags = fl) for m in ls)
     return SlabFFT(nk, ny, nyh, nx, nxl, jr, ir, zeros(ComplexF64, nk, nyh, nxl), zeros(ComplexF64, nk, nx, nyhl), kr,
-                   py, ipy, px, ipx, zeros(ComplexF64, sum(sc)), zeros(ComplexF64, sum(rc)), sc, rc)
+                   py, ipy, px, ipx, zeros(ComplexF64, sum(sc)), zeros(ComplexF64, sum(rc)), sc, rc, Dict{Symbol,Any}())
 end
 HSEMHS_block_range(N, p, c) = (b = divrem(N, p); n = b[1] + (c < b[2] ? 1 : 0); (c * b[1] + min(c, b[2]) + 1, n))
 
@@ -277,18 +318,30 @@ kyglobal(S::SlabFFT, par::ParCtx, jl) = S.jr[par.rank+1][1] + jl - 1
 Threaded transform along dimension 2 of every (plane, row chunk) block of the `np` planes of `src` (3-D, planes along
 dimension 3) into `dst`, with the plans `plans[chunk length]`; Ti, To the element types, nin, nout the input and output
 lengths. The work items are split into chunks, each with its own scratch per chunk length (FFTW plans need the planned
-layout), so the transforms neither allocate per item nor depend on the thread count.
+layout), so the transforms neither allocate per item nor depend on the thread count. The scratch is kept in S under `key`
+(one per transform), so repeated transforms do not allocate it again.
 """
-function rowffts!(dst, src, np::Integer, S::SlabFFT, plans, ::Type{Ti}, ::Type{To}, nin::Int, nout::Int) where {Ti,To}
+function rowffts!(dst, src, np::Integer, S::SlabFFT, plans, ::Type{Ti}, ::Type{To}, nin::Int, nout::Int,
+                  key::Symbol) where {Ti,To}
     nc = length(S.kr); nw = np * nc
     nw == 0 && return nothing
     nch = max(1, min(nw, 8 * Threads.nthreads())); len = cld(nw, nch)
-    ls = sort!(unique(length.(S.kr)))
+    D = Dict{Int,Tuple{Matrix{Ti},Matrix{To}}}
+    bufs = get(S.scratch, key, nothing)
+    if !(bufs isa Vector{D}) || length(bufs) < nch
+        ls = sort!(unique(length.(S.kr)))
+        bufs = [D(m => (Matrix{Ti}(undef, m, nin), Matrix{To}(undef, m, nout)) for m in ls) for _ in 1:nch]
+        S.scratch[key] = bufs
+    end
+    rowffts_chunks!(dst, src, S, plans, bufs::Vector{D}, nch, len, nc, nw, nin, nout)
+    return nothing
+end
+# the threaded loop of `rowffts!`, behind a function barrier (the scratch comes from an untyped store)
+function rowffts_chunks!(dst, src, S, plans, bufs, nch, len, nc, nw, nin, nout)
     Threads.@threads :dynamic for ch in 1:nch
-        bufs = Dict(m => (Matrix{Ti}(undef, m, nin), Matrix{To}(undef, m, nout)) for m in ls)
         for w in (ch-1)*len+1:min(ch * len, nw)
             p = (w - 1) ÷ nc + 1; kr = S.kr[(w-1)%nc+1]
-            a, b = bufs[length(kr)]
+            a, b = bufs[ch][length(kr)]
             @inbounds for q in 1:nin, (r, k) in enumerate(kr)
                 a[r, q] = src[k, q, p]
             end
@@ -302,16 +355,16 @@ function rowffts!(dst, src, np::Integer, S::SlabFFT, plans, ::Type{Ti}, ::Type{T
 end
 
 function fwd!(S::SlabFFT, par::ParCtx, r::AbstractArray{Float64,3})
-    rowffts!(S.A, r, S.nxl, S, S.py, Float64, ComplexF64, S.ny, S.nyh)              # y: r2c per (x plane, rows)
+    rowffts!(S.A, r, S.nxl, S, S.py, Float64, ComplexF64, S.ny, S.nyh, :fwd_y)      # y: r2c per (x plane, rows)
     transpose_fwd!(S, par)
-    rowffts!(S.T, S.T, size(S.T, 3), S, S.px, ComplexF64, ComplexF64, S.nx, S.nx)   # x: c2c per (ky plane, rows)
+    rowffts!(S.T, S.T, size(S.T, 3), S, S.px, ComplexF64, ComplexF64, S.nx, S.nx, :fwd_x)   # x: c2c per (ky plane, rows)
     return S.T
 end
 
 function bwd!(S::SlabFFT, par::ParCtx, out::AbstractArray{Float64,3})
-    rowffts!(S.T, S.T, size(S.T, 3), S, S.ipx, ComplexF64, ComplexF64, S.nx, S.nx)
+    rowffts!(S.T, S.T, size(S.T, 3), S, S.ipx, ComplexF64, ComplexF64, S.nx, S.nx, :bwd_x)
     transpose_bwd!(S, par)
-    rowffts!(out, S.A, S.nxl, S, S.ipy, ComplexF64, Float64, S.nyh, S.ny)          # c2r overwrites a (scratch)
+    rowffts!(out, S.A, S.nxl, S, S.ipy, ComplexF64, Float64, S.nyh, S.ny, :bwd_y)  # c2r overwrites a (scratch)
     return out
 end
 

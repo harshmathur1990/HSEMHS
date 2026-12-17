@@ -366,5 +366,39 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, H.EquilibriumCotangent(ws); on_not_stationary = :ignore)
         H.free_embedded!(ws)
     end
+
+    # The calls an inversion repeats allocate nothing that grows with the slab once warmed up: the workspace keeps its
+    # buffers and record, the per-chunk scratch is pooled, and `out` takes the caller's arrays. Bytes per call on the
+    # 11 × 12 and 24 × 18 fixtures, references fixed (as an inversion runs): what is left is per call and per thread
+    # (task launches, the status), the same for both. The tangent's and the adjoint's results equal those of new arrays.
+    @testset "allocations do not grow with the slab: $(case.name)" for case in
+            filter(c -> c.name in ("column-hse-ltau", "column-hse-logm", "column-hse-z anchor bottom"), adjoint_cases())
+        bytes(f) = (f(); f(); minimum(@allocated(f()) for _ in 1:3))
+        tangent = case.mode in (:column_hse_ltau, :column_hse_logm)
+        per = map(("11x12", "24x18")) do tag
+            inp = adjoint_inputs(case.grid, tag)
+            ws = adjoint_workspace(comm, case, inp, tab)
+            lT = off_breaks(inp.lnT, tab)
+            B = case.B ? (inp.Bx, inp.By, inp.Bz) : ntuple(_ -> zeros(size(lT)), 3)
+            freeze_references!(ws, lT, B)
+            solve = bytes(() -> H.solve_embedded!(ws, lT, B...))
+            recorded = bytes(() -> H.solve_embedded!(ws, lT, B...; record = true))
+            bar = H.EquilibriumCotangent(ws); bar.rho .= 1 ./ ws.res.rho; bar.z .= 1e-5
+            adj = H.adjoint_embedded!(ws, bar)
+            fresh = copy(adj.lnT)
+            adjoint = bytes(() -> H.adjoint_embedded!(ws, bar; out = adj))
+            @test adj.lnT == fresh
+            dT = 0.01 .* lT
+            tan = tangent ? H.tangent_embedded!(ws, dT) : nothing
+            fz = tangent ? copy(tan.z) : nothing
+            tbytes = tangent ? bytes(() -> H.tangent_embedded!(ws, dT; out = tan)) : 0
+            tangent && @test tan.z == fz
+            H.free_embedded!(ws)
+            (cols = length(inp.x) * length(inp.y), b = (solve, recorded, adjoint, tbytes))
+        end
+        growth = (per[2].b .- per[1].b) ./ (per[2].cols - per[1].cols)        # bytes per added column
+        @info "allocations per call (11x12, 24x18) and per added column" case.name per[1].b per[2].b growth
+        @test all(<(8), growth)
+    end
   end
 end

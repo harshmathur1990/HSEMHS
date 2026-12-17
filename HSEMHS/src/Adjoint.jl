@@ -54,20 +54,48 @@ function new_record(ws::EmbeddedWorkspace)
             u_start = zeros(s), z_start = zeros(s), z_column = zeros(s), align_ref = Ref(NaN))
 end
 
-"""The record of a finished solve: inputs, a snapshot of the result and the stage tapes."""
+"""
+The record buffers of the workspace (`new_record`), made on the first recorded solve and reused: any solve ends the
+previous record, so its tapes (emptied by each column, keeping their capacity) and arrays are free for the next one.
+"""
+function record_buffers!(ws::EmbeddedWorkspace)
+    r = get(ws.cache, :record, nothing)
+    r === nothing && (r = new_record(ws); ws.cache[:record] = r)
+    return r
+end
+
+"""Copy the fields of result `src` into `dst` (same shapes); the status is shared (each solve makes a new one)."""
+function copy_result!(dst::EquilibriumResult, src::EquilibriumResult)
+    copyto!(dst.lnP, src.lnP); copyto!(dst.Pgas, src.Pgas); copyto!(dst.rho, src.rho); copyto!(dst.ne, src.ne)
+    copyto!(dst.chi500, src.chi500); copyto!(dst.tau500, src.tau500); copyto!(dst.logtau500, src.logtau500)
+    copyto!(dst.z, src.z); copyto!(dst.z_tau1, src.z_tau1); copyto!(dst.eos_flags, src.eos_flags)
+    copyto!(dst.Pgas_start, src.Pgas_start); dst.status = src.status
+    return dst
+end
+
+"""
+The record of a finished solve: inputs, a copy of the result and the stage tapes, in workspace buffers (the record ends
+at the next solve, which is the only writer of these buffers). ln T is the solve's own copy (`solve_embedded!`).
+"""
 function finish_record!(ws::EmbeddedWorkspace, rec, lT, bx, by, bz)
-    return (ne_given = false, valid = ws.res.status.valid, mode = ws.mode, lnT = copy(lT), Bx = copy(bx), By = copy(by),
-            Bz = copy(bz), res = snapshot(ws.res), rec = rec)
+    res = get(ws.cache, :record_res, nothing)
+    if res === nothing
+        res = EquilibriumResult(size(ws.res.lnP)...); ws.cache[:record_res] = res
+    end
+    return (ne_given = false, valid = ws.res.status.valid, mode = ws.mode, lnT = lT, Bx = copyto!(buffer!(ws, :record_Bx), bx),
+            By = copyto!(buffer!(ws, :record_By), by), Bz = copyto!(buffer!(ws, :record_Bz), bz),
+            res = copy_result!(res, ws.res), rec = rec)
 end
 
 # ---- the adjoint -----------------------------------------------------------------------------------------------------
 
 """
-    adjoint_embedded!(ws, bar) -> EquilibriumAdjoint
+    adjoint_embedded!(ws, bar; out = nothing) -> EquilibriumAdjoint
 
 Collective. The cotangents of ln T and B of the last solve on `ws`, which must have been `solve_embedded!(...; record =
 true)` and valid, for the output cotangents `bar` (an `EquilibriumCotangent` on this rank's slab). The workspace and its
-record are not changed, so several cotangents can be pulled back through one solve.
+record are not changed, so several cotangents can be pulled back through one solve. `out`: an `EquilibriumAdjoint` of an
+earlier call whose arrays receive the cotangents (overwritten), instead of new arrays.
 
 The Poisson modes differentiate the stationary point of Φ (the implicit-function theorem). A solve that stopped short of
 it (the default `polish = 0` usually does) has no such derivative, and an abnormal exit of the adjoint's own linear solve
@@ -77,7 +105,8 @@ included, on the test fixtures); `:warn` returns them with a warning, `:ignore` 
 `polish ≥ 3` in the Poisson options of a solve whose adjoint is wanted. The Poisson τ options that change the objective
 (`horiz_weight ≠ 1`, `lnp_bound`, `cut_dlnp`) are refused: the adjoint differentiates Φ without them.
 """
-function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_not_stationary::Symbol = :error, kw...)
+function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_not_stationary::Symbol = :error,
+                           out::Union{Nothing,EquilibriumAdjoint} = nothing, kw...)
     t0 = time()
     shp = (length(ws.axis), ws.par.block.ny, ws.par.block.nx)
     on_not_stationary in (:error, :warn, :ignore) ||
@@ -99,9 +128,12 @@ function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_
             size(a) == shp || invalid("cotangent $nm has size $(size(a)); this rank's slab is $shp (vertical, y, x)")
             all(isfinite, a) || invalid("cotangent $nm has non-finite values")
         end
+        out === nothing || all(a -> size(a) == shp, (out.lnT, out.Bx, out.By, out.Bz)) ||
+            invalid("out has arrays of another size than this rank's slab $shp")
         nothing
     end
-    X̄ = zeros(shp); B̄ = (zeros(shp), zeros(shp), zeros(shp))
+    X̄, B̄ = out === nothing ? (zeros(shp), (zeros(shp), zeros(shp), zeros(shp))) :
+           (fill!(out.lnT, 0.0), (fill!(out.Bx, 0.0), fill!(out.By, 0.0), fill!(out.Bz, 0.0)))
     info = Dict{String,Any}()
     status = if ws.mode in (:column_hse_ltau, :column_hse_logm)
         column_tau_adjoint!(X̄, B̄, ws, bar); :exact
@@ -136,10 +168,10 @@ end
 """Column HSE on the τ or mass axis: outputs → (ln P, z) → alignment → columns (design/adjoint/02)."""
 function column_tau_adjoint!(X̄, B̄, ws::EmbeddedWorkspace, bar)
     t = ws.tape; res = t.res; lT = t.lnT
-    ū = zeros(size(lT))
+    ū = fill!(buffer!(ws, :adj_u), 0.0)
     state_vjp!(X̄, ū, bar, lT, res.lnP, ws.eos)
-    l̄ = mass_mode(ws.mode) ? bar.logtau500 .+ bar.tau500 .* res.tau500 .* log(10.0) : nothing
-    return column_tau_core!(X̄, B̄, ws, ū, copy(bar.z), res.lnP; l̄ = l̄)
+    l̄ = mass_mode(ws.mode) ? (buffer!(ws, :adj_l) .= bar.logtau500 .+ bar.tau500 .* res.tau500 .* log(10.0)) : nothing
+    return column_tau_core!(X̄, B̄, ws, ū, copyto!(buffer!(ws, :adj_z), bar.z), res.lnP; l̄ = l̄)
 end
 
 """
@@ -151,22 +183,38 @@ function column_tau_core!(X̄, B̄, ws::EmbeddedWorkspace, ū, z̄, lnP; l̄ = n
     t = ws.tape; rec = t.rec; lT = t.lnT; par = ws.par; mass = mass_mode(ws.mode)
     nk, ny, nx = size(lT)
     if mass
-        l̄ === nothing && (l̄ = zeros(size(lT)))
-        PoissonTau.gauge_vjp!(par, z̄, rec.z_al, ws.axis, PoissonTau.logtau_mass(lT, lnP, ws.axis, ws.eos), l̄)
-        PoissonTau.logtau_mass_vjp!(X̄, ū, l̄, lT, lnP, ws.axis, ws.eos)
+        l̄ === nothing && (l̄ = fill!(buffer!(ws, :adj_l), 0.0))
+        PoissonTau.gauge_vjp!(par, z̄, rec.z_al, ws.axis, PoissonTau.logtau_mass!(buffer!(ws, :logtau), lT, lnP, ws.axis, ws.eos), l̄)
+        lpool = scratch_pool!(ws, :logtau_vjp, NTuple{6,Vector{Float64}}, () -> ntuple(_ -> zeros(nk), 6))
+        PoissonTau.logtau_mass_vjp!(X̄, ū, l̄, lT, lnP, ws.axis, ws.eos; scratch = () -> take_scratch!(lpool))
     else
         PoissonTau.gauge_vjp!(par, z̄, rec.z_al, ws.axis)
     end
     ws.column.align == "ptot" && PoissonTau.align_ptot_vjp!(par, z̄, ū, X̄, B̄, rec.z_col, lnP, lT, t.Bx, t.By, t.Bz,
                                                             ws.eos, ws.g; ref = rec.align_ref[])
     mu = ws.view.mu
+    T = Tuple{Vector{Float64},Vector{Float64},Vector{Float64},Tuple{Vector{Float64},Vector{Float64}}}
+    pool = scratch_pool!(ws, :adjoint_replay, T, () -> (zeros(nk), zeros(nk), zeros(nk), (Float64[], Float64[])))
+    presize_replay!(pool, rec.tapes, 4)
     @cols i j nx ny begin
+        buf = take_scratch!(pool)                        # per chunk: the replay of hse_tau_vjp!
+    end begin
         @inbounds begin
             PoissonTau.hse_tau_vjp!(@view(X̄[:, j, i]), @view(ū[:, j, i]), @view(z̄[:, j, i]), @view(lT[:, j, i]), ws.axis,
-                                    ws.eos, ws.g, rec.tapes[j, i]; mu = mu, mass = mass)
+                                    ws.eos, ws.g, rec.tapes[j, i]; mu = mu, mass = mass, buf = buf)
         end
     end
     return X̄
+end
+
+"""Capacity for the longest recorded column in the substep-state vectors (item[s] of each pool item) of a replay pool, so
+that a column longer than its chunk saw before does not grow them."""
+function presize_replay!(pool::ScratchPool, tapes, s)
+    ns = maximum(t -> length(t.k), tapes; init = 0)
+    for it in pool.items
+        sizehint!(it[s][1], ns); sizehint!(it[s][2], ns)
+    end
+    return pool
 end
 
 """The τ-grid problem of the recorded Poisson solve, at its start (weights formed there) and its cut level."""
@@ -238,8 +286,9 @@ function height_tau_vjp!(χ̄, τ̄, ws::EmbeddedWorkspace, chi)
     o = ws.column; z = ws.axis; nk, ny, nx = size(chi)
     t = slant(ws.view)
     if t == (0.0, 0.0)
+        pool = scratch_pool!(ws, :height_tau_vjp, Vector{Float64}, () -> zeros(nk))
         @cols i j nx ny begin
-            tc = zeros(nk)
+            tc = take_scratch!(pool)                     # per chunk
         end begin
             @inbounds begin
                 m = tau_column!(tc, @view(chi[:, j, i]), z; top = o.tau_top, H_max = o.H_max, mu = o.mu)
@@ -258,15 +307,19 @@ end
 function column_z_adjoint!(X̄, ws::EmbeddedWorkspace, bar)
     t = ws.tape; rec = t.rec; res = t.res; lT = t.lnT
     nk, ny, nx = size(lT)
-    τ̄ = bar.tau500 .+ ifelse.(bar.logtau500 .== 0, 0.0, bar.logtau500 ./ (res.tau500 .* log(10.0)))   # τ₁ = 0: top = :zero
-    χ̄ = height_tau_vjp!(zeros(size(lT)), τ̄, ws, res.chi500)
-    ū = zeros(size(lT))
+    # τ₁ = 0: top = :zero
+    τ̄ = buffer!(ws, :adj_tau) .= bar.tau500 .+ ifelse.(bar.logtau500 .== 0, 0.0, bar.logtau500 ./ (res.tau500 .* log(10.0)))
+    χ̄ = height_tau_vjp!(fill!(buffer!(ws, :adj_chi), 0.0), τ̄, ws, res.chi500)
+    ū = fill!(buffer!(ws, :adj_u), 0.0)
     state_vjp!(X̄, ū, bar, lT, res.lnP, ws.eos; chibar = χ̄)     # the state at ln P (ln P_ref at the anchor node)
     o = hse_opts(ws.column, ws.g)
+    pool = scratch_pool!(ws, :adjoint_rk4, Tuple{Vector{Float64},Vector{Float64}}, () -> (Float64[], Float64[]))
     @cols i j nx ny begin
+        buf = take_scratch!(pool)                        # per chunk: the scratch of hse_column_vjp!
+    end begin
         @inbounds begin
             hse_column_vjp!(@view(X̄[:, j, i]), @view(ū[:, j, i]), @view(lT[:, j, i]), ws.axis, ws.eos, o, rec.rk4[j, i];
-                            u = @view(res.lnP[:, j, i]))      # the recorded ln P (the replay's, bit for bit)
+                            u = @view(res.lnP[:, j, i]), buf = buf)      # the recorded ln P (the replay's, bit for bit)
         end
     end
     return X̄

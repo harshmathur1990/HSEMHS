@@ -1,8 +1,10 @@
 # Forward tangent of recorded column hydrostatic equilibrium. No perturbed reconstructions.
 
-"""Replay a recorded Heun column and propagate a ln-temperature direction, including state-dependent step lengths."""
-function column_tau_tangent!(ud,zd,X,Xd,axis,eos,g,tape;mu=1.0,mass=false)
-    P=PoissonTau; n=length(X); u=zeros(n); z=zeros(n); states=(Float64[],Float64[])
+"""Replay a recorded Heun column and propagate a ln-temperature direction, including state-dependent step lengths.
+`buf`: scratch (ln P, z of length n and the substep states, two vectors) reused across columns, else allocated."""
+function column_tau_tangent!(ud,zd,X,Xd,axis,eos,g,tape;mu=1.0,mass=false,buf=nothing)
+    P=PoissonTau; n=length(X)
+    u,z,states=buf===nothing ? (zeros(n),zeros(n),(Float64[],Float64[])) : buf
     P.hse_tau_replay!(u,z,X,axis,eos,g,tape;mu,mass,st=states) || invalid("recorded column tangent left the EOS table")
     fill!(ud,0);fill!(zd,0)
     if !mass
@@ -33,26 +35,21 @@ function column_tau_tangent!(ud,zd,X,Xd,axis,eos,g,tape;mu=1.0,mass=false)
     ud,zd
 end
 
-function _alignment_tangent!(zd,ud,Xd,Bd,ws)
-    P=PoissonTau;t=ws.tape;X=t.lnT;u=t.res.lnP;z=t.rec.z_col
+# Bd: the B tangents (Bx, By, Bz), or nothing for none. t: the record (ws.tape), passed in so that its fields are typed.
+function _alignment_tangent!(zd,ud,Xd,Bd,ws,t)
+    P=PoissonTau;X=t.lnT;u=t.res.lnP;z=t.rec.z_col
     nx=ws.par.block.nx;ny=ws.par.block.ny;n=length(ws.axis)
     bx,by,bz=t.Bx,t.By,t.Bz
-    lpt=zeros(size(X));ld=similar(lpt)
+    lpt=buffer!(ws,:tangent_lpt);ld=buffer!(ws,:tangent_ld)
     for I in eachindex(X)
         pressure=exp(u[I]);mag=(bx[I]^2+by[I]^2+bz[I]^2)/(2P.MU0)
         lpt[I]=log(pressure+mag)
-        ld[I]=(pressure*ud[I]+(bx[I]*Bd[1][I]+by[I]*Bd[2][I]+bz[I]*Bd[3][I])/P.MU0)/(pressure+mag)
+        ld[I]=(pressure*ud[I]+(Bd===nothing ? 0.0 : (bx[I]*Bd[1][I]+by[I]*Bd[2][I]+bz[I]*Bd[3][I])/P.MU0))/(pressure+mag)
     end
     # the reference the recorded solve aligned on: fixed (no tangent), or the median of the bottoms, whose tangent is
     # that of the middle column(s); the same on every rank, so either branch runs the same collectives everywhere
     fixed=t.rec.align_ref[]
-    if isfinite(fixed)
-        reference=fixed;rd=0.0
-    else
-        bottoms=vec(copy(lpt[n,:,:]));reference=P.gquantiles(ws.par,[bottoms],0.5)[1]
-        weights=P.gquantile_vjp(ws.par,bottoms,0.5,1.0)
-        rd=P.gsum(ws.par,sum(weights.*vec(ld[n,:,:])))
-    end
+    reference::Float64,rd::Float64=isfinite(fixed) ? (fixed,0.0) : _median_reference_tangent(ws,lpt,ld,n)
     for i in 1:nx,j in 1:ny
         bottom=lpt[n,j,i]
         if bottom<reference
@@ -71,59 +68,92 @@ function _alignment_tangent!(zd,ud,Xd,Bd,ws)
                 shift=(1-w)*zd[k-1,j,i]+w*zd[k,j,i]+(z[k,j,i]-z[k-1,j,i])*wd
             end
         end
-        zd[:,j,i].-=shift
+        for k in 1:n;zd[k,j,i]-=shift;end
     end
     zd
+end
+
+# (reference, its tangent) of the median alignment: the median bottom and the tangent of the middle column(s). Collective.
+function _median_reference_tangent(ws,lpt,ld,n)
+    P=PoissonTau
+    bottoms=vec(copy(lpt[n,:,:]));reference=P.gquantiles(ws.par,[bottoms],0.5)[1]
+    weights=P.gquantile_vjp(ws.par,bottoms,0.5,1.0)
+    reference,P.gsum(ws.par,sum(weights.*vec(ld[n,:,:])))
 end
 
 """Analytic tangent of the last recorded column HSE solve in ln-temperature and magnetic directions.
 Supports log-tau and column-mass modes. All arrays are rank-local (vertical,y,x).
 The record, EOS cells, step branches, quantile ties and pressure boundary match adjoint_embedded!.
-"""
-function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=zeros(size(Xd)),By=zeros(size(Xd)),Bz=zeros(size(Xd)))
+Bx, By, Bz: the B direction (none: zero). `out`: an `EquilibriumCotangent` of an earlier call to overwrite, instead of a
+new one (the tangents are returned in its fields)."""
+function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=nothing,out=nothing)
+    Bs=(Bx,By,Bz)
     agree(ws.par.comm,"tangent_embedded!") do
         ws.mode in (:column_hse_ltau,:column_hse_logm) || invalid("analytic tangent currently requires column HSE on log tau or column mass")
         ws.tape!==nothing && ws.tape.valid && !ws.tape.ne_given || invalid("tangent needs a valid recorded solve")
         size(Xd)==size(ws.tape.lnT) && all(isfinite,Xd) || invalid("invalid ln-temperature direction")
-        all(b->size(b)==size(Xd) && all(isfinite,b),(Bx,By,Bz)) || invalid("invalid magnetic tangent")
+        all(isnothing,Bs) || all(b->b!==nothing && size(b)==size(Xd) && all(isfinite,b),Bs) || invalid("invalid magnetic tangent")
+        out===nothing || out isa EquilibriumCotangent && all(nm->size(getfield(out,nm))==size(Xd),COTANGENT_FIELDS) ||
+            invalid("out must be an EquilibriumCotangent of this rank's slab")
     end
-    X=ws.tape.lnT;u=ws.tape.res.lnP;mass=mass_mode(ws.mode)
-    out=EquilibriumCotangent(ws);ud=out.lnP;zd=out.z
-    nx=ws.par.block.nx;ny=ws.par.block.ny
+    # a new name: the do-block above captures `out`, and assigning a captured variable again would box it
+    o=out===nothing ? EquilibriumCotangent(ws) : out
+    out===nothing || for nm in COTANGENT_FIELDS;fill!(getfield(o,nm)::Array{Float64,3},0.0);end
+    _tangent!(o,ws,ws.tape,Xd,all(isnothing,Bs) ? nothing : Bs)
+end
+
+# the body of tangent_embedded!, behind a function barrier: ws.tape is untyped, its fields are concrete here
+function _tangent!(out,ws,t,Xd,Bd)
+    X=t.lnT;u=t.res.lnP;mass=mass_mode(ws.mode)
+    ud=out.lnP;zd=out.z
+    nx=ws.par.block.nx;ny=ws.par.block.ny;n=length(ws.axis)
+    tapes=t.rec.tapes;axis=ws.axis;eos=ws.eos;g=ws.g;mu=ws.view.mu
+    T=Tuple{Vector{Float64},Vector{Float64},Tuple{Vector{Float64},Vector{Float64}}}
+    pool=presize_replay!(scratch_pool!(ws,:tangent_replay,T,()->(zeros(n),zeros(n),(Float64[],Float64[]))),tapes,3)
     @cols i j nx ny begin
+        buf=take_scratch!(pool)                            # per chunk: the replay of column_tau_tangent!
+    end begin
         column_tau_tangent!(@view(ud[:,j,i]),@view(zd[:,j,i]),@view(X[:,j,i]),@view(Xd[:,j,i]),
-            ws.axis,ws.eos,ws.g,ws.tape.rec.tapes[j,i];mu=ws.view.mu,mass)
+            axis,eos,g,tapes[j,i];mu,mass,buf)
     end
-    ws.column.align=="ptot" && _alignment_tangent!(zd,ud,Xd,(Bx,By,Bz),ws)
+    ws.column.align=="ptot" && _alignment_tangent!(zd,ud,Xd,Bd,ws,t)
     for I in eachindex(X)
-        r,n,c,rx,ry,nx_,ny_,cx,cy,_=state_d(ws.eos,X[I],u[I])
+        r,n_,c,rx,ry,nx_,ny_,cx,cy,_=state_d(eos,X[I],u[I])
         out.Pgas[I]=exp(u[I])*ud[I];out.rho[I]=exp(r)*(rx*Xd[I]+ry*ud[I])
-        out.ne[I]=exp(n)*(nx_*Xd[I]+ny_*ud[I]);out.chi500[I]=exp(c)*(cx*Xd[I]+cy*ud[I])
+        out.ne[I]=exp(n_)*(nx_*Xd[I]+ny_*ud[I]);out.chi500[I]=exp(c)*(cx*Xd[I]+cy*ud[I])
     end
-    if mass
-        lm=log(10.0).*ws.axis
-        for i in 1:nx,j in 1:ny
-            tau=0.0;td=0.0;previous=0.0;pd=0.0
-            for k in eachindex(ws.axis)
-                r,_,c,rx,ry,_,_,cx,cy,_=state_d(ws.eos,X[k,j,i],u[k,j,i])
-                f=exp(c-r+lm[k]);fd=f*((cx-rx)*Xd[k,j,i]+(cy-ry)*ud[k,j,i])
-                if k==1;tau=f;td=fd
-                else;h=(lm[k]-lm[k-1])/2;tau+=h*(previous+f);td+=h*(pd+fd);end
-                previous=f;pd=fd;out.tau500[k,j,i]=td;out.logtau500[k,j,i]=td/(tau*log(10.0))
-            end
-        end
-    end
+    mass && _mass_tau_tangent!(out,ws,X,u,Xd,ud)
     gauge=0.0
     for i in 1:nx,j in 1:ny
-        axis=mass ? @view(ws.tape.res.logtau500[:,j,i]) : ws.axis
-        k,w=PoissonTau.lt_bracket(axis,0.0)
-        derivative=(1-w)*zd[k,j,i]+w*zd[k+1,j,i]
-        if mass
-            z=ws.tape.rec.z_al
-            derivative-=(z[k+1,j,i]-z[k,j,i])*((1-w)*out.logtau500[k,j,i]+w*out.logtau500[k+1,j,i])/(axis[k+1]-axis[k])
-        end
-        gauge+=derivative
+        gauge+=mass ? _gauge_tangent(zd,out.logtau500,@view(t.res.logtau500[:,j,i]),t.rec.z_al,j,i) :
+                      _gauge_tangent(zd,nothing,axis,nothing,j,i)
     end
     shift=PoissonTau.gsum(ws.par,gauge)/(ny*ws.par.NX);zd.-=shift
     out
+end
+
+# τ₅₀₀ and log τ₅₀₀ tangents on the mass axis (the trapezoid of `logtau_mass`)
+function _mass_tau_tangent!(out,ws,X,u,Xd,ud)
+    nx=ws.par.block.nx;ny=ws.par.block.ny
+    for i in 1:nx,j in 1:ny
+        tau=0.0;td=0.0;previous=0.0;pd=0.0
+        for k in eachindex(ws.axis)
+            r,_,c,rx,ry,_,_,cx,cy,_=state_d(ws.eos,X[k,j,i],u[k,j,i])
+            f=exp(c-r+log(10.0)*ws.axis[k]);fd=f*((cx-rx)*Xd[k,j,i]+(cy-ry)*ud[k,j,i])
+            if k==1;tau=f;td=fd
+            else;h=(log(10.0)*ws.axis[k]-log(10.0)*ws.axis[k-1])/2;tau+=h*(previous+f);td+=h*(pd+fd);end
+            previous=f;pd=fd;out.tau500[k,j,i]=td;out.logtau500[k,j,i]=td/(tau*log(10.0))
+        end
+    end
+end
+
+# the tangent of column (j, i)'s z(τ = 1) on `axis` (log10 τ); on the mass axis (logtau, z_al given) with the tangent of
+# log τ, which moves the point where log τ = 0
+function _gauge_tangent(zd,logtau,axis,z_al,j,i)
+    k,w=PoissonTau.lt_bracket(axis,0.0)
+    derivative=(1-w)*zd[k,j,i]+w*zd[k+1,j,i]
+    if logtau!==nothing
+        derivative-=(z_al[k+1,j,i]-z_al[k,j,i])*((1-w)*logtau[k,j,i]+w*logtau[k+1,j,i])/(axis[k+1]-axis[k])
+    end
+    derivative
 end
