@@ -244,8 +244,10 @@ include("embedded_helpers.jl")
         # fitted on the 24x18 fixtures at 1, 4, 8 and 16 threads (Julia 1.13.1, 29 Oct 2026; at 4 threads the gate's
         # 1.8 / 4.7 / 1114 / 20282) and × 1.5; the Poisson kernels allocate temporaries every CG iteration. mhs_poisson_z
         # varies by up to 30 % between runs with more than one thread (scheduling), refitted on the largest of repeated
-        # runs (Julia 1.12.3, 27 Nov 2026: 648 / 1486 / 1980 / 2524 at 1 / 4 / 8 / 16 threads)
-        ab = Dict(:column_hse_z => (1.1, 0.14), :column_hse_ltau => (4.5, 0.01), :mhs_poisson_z => (900.0, 110.0),
+        # runs (Julia 1.12.3, 27 Nov 2026: 648 / 1486 / 1980 / 2524 at 1 / 4 / 8 / 16 threads). The column modes reuse the
+        # workspace's buffers since 16 Dec 2026 (0.1 volumes on 1 thread, 0.15 on 8, the task launches): a + b·threads
+        # with room for the per-thread costs of other machines
+        ab = Dict(:column_hse_z => (0.2, 0.05), :column_hse_ltau => (0.3, 0.05), :mhs_poisson_z => (900.0, 110.0),
                   :mhs_poisson_ltau => (17300.0, 520.0))
         budgets = Dict(m => 1.5 * (a + b * Threads.nthreads()) for (m, (a, b)) in ab)
         for mode in filter(!H.mass_mode, H.EMBEDDED_MODES)
@@ -262,6 +264,20 @@ include("embedded_helpers.jl")
             @info "embedded allocations" mode bytes = a volumes = round(c; digits = 1)
             @test c <= budgets[mode]
             H.free_embedded!(ws)
+        end
+    end
+
+    @testset "no boxed captures in the alignment and weight kernels" begin
+        # a variable that a closure (a threaded loop, a comprehension) captures and that is assigned more than once is
+        # boxed: an allocation at every use, per column. The budgets above are too loose to see it (the reassigned
+        # alignment reference cost 0.6 volumes per solve), so the lowered code is checked, keyword bodies included.
+        for (m, f) in ((H.PoissonTau, "align_ptot!"), (H.PoissonTau, "align_ptot_vjp!"), (H.PoissonTau, "tp_weights!"),
+                       (H, "hse_column!"), (H, "tangent_embedded!"), (H.Slab, "gkth"), (H.PoissonZ, "pcg!"),
+                       (H.PoissonZ, "zprob"), (H.PoissonTau, "resid_vjp"), (H.PoissonTau, "tau_newton_ops"))
+            fns = [getfield(m, n) for n in names(m; all = true) if occursin(Regex("^#?\\Q$f\\E(#\\d+)?\$"), String(n))]
+            irs = [Base.uncompressed_ir(me) for fn in fns for me in methods(fn) if parentmodule(me) === m]
+            @test !isempty(irs)
+            @test !any(ir -> any(st -> occursin("Core.Box", string(st)), ir.code), irs)
         end
     end
 

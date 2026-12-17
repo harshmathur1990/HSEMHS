@@ -397,6 +397,7 @@ mutable struct EmbeddedWorkspace
     warm::Any                         # mhs-poisson-ltau, -logm: (ln P on levels k_c…, cut heights) of the last valid solve and of its column HSE, or nothing
     tape::Any                         # what adjoint_embedded! needs from the last solve when it was recorded (Adjoint.jl), or nothing
     layer_scales::Any                 # Poisson modes: fixed layer scales of Φ's weights (set_layer_scales!), or nothing (medians)
+    cache::Dict{Symbol,Any}           # buffers reused by every solve, record, adjoint and tangent (`buffer!`, `record_buffers!`)
 end
 
 height_mode(mode) = mode in (:column_hse_z, :mhs_poisson_z)
@@ -404,6 +405,47 @@ poisson_mode(mode) = mode in (:mhs_poisson_z, :mhs_poisson_ltau, :mhs_poisson_lo
 mass_mode(mode) = mode in (:column_hse_logm, :mhs_poisson_logm)
 """The Gauss–Newton solve on the τ or the mass axis (PoissonTau)."""
 gn_mode(mode) = mode in (:mhs_poisson_ltau, :mhs_poisson_logm)
+
+"""
+    buffer!(ws, name, dims = slab) -> Array{Float64}
+
+The workspace's buffer `name`, allocated on the first call and the same array afterwards, so that repeated solves,
+adjoints and tangents do not allocate (and do not drive the garbage collector). Its contents are what its last user left:
+callers overwrite or fill it. Each name has one user at a time.
+"""
+function buffer!(ws::EmbeddedWorkspace, name::Symbol, dims::NTuple{N,Int} = (length(ws.axis), ws.par.block.ny, ws.par.block.nx)) where {N}
+    a = get(ws.cache, name, nothing)
+    a isa Array{Float64,N} && size(a) == dims && return a
+    b = zeros(dims)
+    ws.cache[name] = b
+    return b
+end
+
+"""
+Per-chunk scratch of a `@cols` loop kept in the workspace (`scratch_pool!`): one item per chunk of the loop, handed out by
+`take_scratch!` in the loop's setup, so that the scratch (and the capacity its vectors grew to) is reused by every call.
+"""
+mutable struct ScratchPool{T}
+    items::Vector{T}
+    next::Threads.Atomic{Int}
+end
+
+"""
+    scratch_pool!(ws, name, T, make) -> ScratchPool{T}
+
+The workspace's pool `name` of scratch items of type `T` (made by `make()`), one per chunk of a `@cols` loop over the
+slab's columns, ready for one loop: each chunk's setup calls `take_scratch!` once and gets its own item.
+"""
+function scratch_pool!(ws::EmbeddedWorkspace, name::Symbol, ::Type{T}, make) where {T}
+    nch = Slab.colchunks(ws.par.block.nx * ws.par.block.ny)[1]
+    p = get(ws.cache, name, nothing)
+    if !(p isa ScratchPool{T}) || length(p.items) < nch
+        p = ScratchPool{T}(T[make() for _ in 1:nch], Threads.Atomic{Int}(0)); ws.cache[name] = p
+    end
+    p.next[] = 0
+    return p::ScratchPool{T}
+end
+take_scratch!(p::ScratchPool) = p.items[Threads.atomic_add!(p.next, 1) + 1]
 
 """Owned global x indices of this workspace's slab."""
 owned_columns(ws::EmbeddedWorkspace) = owned_x(ws.par)
@@ -544,7 +586,7 @@ function prepare_embedded(comm::MPI.Comm, mode::Symbol; axis, x, y, eos, g, colu
     end
     res = EquilibriumResult(length(ax), length(ys), b.nx)
     return EmbeddedWorkspace(mode, par, ax, xs, ys, dx, dy, tab, Float64(g), col, poisson, fft, res, logf, progress,
-                             view, nothing, nothing, nothing)
+                             view, nothing, nothing, nothing, Dict{Symbol,Any}())
 end
 
 """Release the communicators of the workspace's slab context (collective). The workspace cannot be used afterwards."""
@@ -594,7 +636,7 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
         Bs = (Bx, By, Bz)
         if all(isnothing, Bs)
             needB && invalid("mode :$(ws.mode)$(colt ? " with align = \"ptot\"" : "") needs Bx, By, Bz")
-            Bs = (zeros(shp), zeros(shp), zeros(shp))
+            Bs = (fill!(buffer!(ws, :zero_Bx), 0.0), fill!(buffer!(ws, :zero_By), 0.0), fill!(buffer!(ws, :zero_Bz), 0.0))
         else
             any(isnothing, Bs) && invalid("give all of Bx, By, Bz or none")
             for (nm, B) in zip(("Bx", "By", "Bz"), Bs)
@@ -602,12 +644,13 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
                 all(isfinite, B) || invalid("$nm has non-finite values")
             end
         end
-        (Float64.(lnT), map(B -> B isa Array{Float64,3} ? B : Float64.(B), Bs))
+        # ln T copied into a workspace buffer (the stages and the record read it; the caller may change its array)
+        (copyto!(buffer!(ws, :lnT_in), lnT), map(B -> B isa Array{Float64,3} ? B : Float64.(B), Bs))
     end
     lT, (bx, by, bz) = inputs
     st = EquilibriumStatus()
     res = ws.res
-    rec = record && lnne === nothing ? new_record(ws) : nothing
+    rec = record && lnne === nothing ? record_buffers!(ws) : nothing
     st.stats["ne_given"] = lnne !== nothing
     if lnne !== nothing
         ne_given!(ws, lT, Float64.(lnne), st)
@@ -729,7 +772,10 @@ function column_z!(ws::EmbeddedWorkspace, lT, st; rec = nothing)
     o = hse_opts(ws.column, ws.g)
     nk, ny, nx = size(lT)
     ncol = ny * nx
-    cst = zeros(UInt8, ny, nx); nsub = zeros(Int16, ny, nx); ttm = zeros(UInt8, ny, nx)
+    # per-column flags, substep counts and τ top closures: workspace buffers
+    cst, nsub, ttm = get!(() -> (zeros(UInt8, ny, nx), zeros(Int16, ny, nx), zeros(UInt8, ny, nx)), ws.cache,
+                          :column_z_flags)::Tuple{Matrix{UInt8},Matrix{Int16},Matrix{UInt8}}
+    fill!(cst, 0); fill!(nsub, 0); fill!(ttm, 0)
     nchunk = min(ncol, 8 * Threads.nthreads())
     bar = Progress(ncol; desc = "Column HSE, height grid (this rank's columns) ", dt = 10, output = stdout,
                    enabled = ws.progress)
@@ -737,11 +783,17 @@ function column_z!(ws::EmbeddedWorkspace, lT, st; rec = nothing)
     ncol > 0 && precompile(Core.kwcall, (typeof((tape = rec === nothing ? nothing : rec.rk4[1, 1],)), typeof(hse_column!),
                                          Vector{Float64}, Vector{Float64}, typeof(@view(lT[:, 1, 1])), typeof(z),
                                          typeof(ws.eos), typeof(o)))
+    ncol > 0 && precompile(column_state!, (Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64},
+                                           Vector{UInt8}, typeof(@view(lT[:, 1, 1])), Vector{Float64}, typeof(z), Int,
+                                           typeof(ws.eos), typeof(o)))
+    T = Tuple{Vector{Float64},Vector{Float64},Vector{Float64},Vector{Float64},Vector{Float64},Vector{Float64},Vector{Float64},
+              Vector{UInt8}}
+    pool = scratch_pool!(ws, :column_z, T, () -> (zeros(nk), zeros(nk), zeros(nk), zeros(nk), zeros(nk), zeros(nk), zeros(nk),
+                                                  zeros(UInt8, nk)))       # one item per chunk (nchunk = the pool's)
     Threads.@threads :static for ch in 1:nchunk
-        u = zeros(nk); m = zeros(nk); chi = zeros(nk); tau = zeros(nk)
-        Pc = zeros(nk); rc = zeros(nk); nc = zeros(nk); sc = zeros(UInt8, nk)
+        u, m, chi, tau, Pc, rc, nc, sc = pool.items[ch]
         for c in ch:nchunk:ncol
-            next!(bar)
+            ws.progress && next!(bar)                     # (a disabled bar still allocates per call)
             j = (c - 1) % ny + 1
             i = (c - 1) ÷ ny + 1
             X = @view lT[:, j, i]
@@ -839,9 +891,13 @@ end
 """ρ, nₑ, χ₅₀₀ and EOS flags on the τ grid; τ and log τ are the native axis (mass axis: computed from the state);
 z(τ = 1) by interpolation in log τ."""
 function tau_state!(ws::EmbeddedWorkspace, lT)
+    mass_mode(ws.mode) || return tau_state_cols!(ws, lT, nothing)
+    return tau_state_cols!(ws, lT, PoissonTau.logtau_mass!(buffer!(ws, :logtau), lT, ws.res.lnP, ws.axis, ws.eos))
+end
+# the columns of `tau_state!`, with log10 τ given (mass axis) or the axis (`lτ = nothing`): one method per case
+function tau_state_cols!(ws::EmbeddedWorkspace, lT, lτ)
     res = ws.res; lt = ws.axis
     nk, ny, nx = size(lT)
-    lτ = mass_mode(ws.mode) ? PoissonTau.logtau_mass(lT, res.lnP, lt, ws.eos) : nothing
     @cols i j nx ny begin
         @inbounds begin
             for k in 1:nk
@@ -862,8 +918,9 @@ function column_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; rec = nothing)
     lnP, z, nfailed, Pt, nb, nbad = PoissonTau.column_hse_tau(ws.par, ws.axis, lT, bx, by, bz, ws.eos, ws.g;
                                                               align = o.align, align_reference = o.align_reference,
                                                               progress = ws.progress, mu = ws.view.mu,
-                                                              mass = mass_mode(ws.mode), rec = rec)
-    res.lnP .= lnP; res.z .= z; res.Pgas .= exp.(lnP)
+                                                              mass = mass_mode(ws.mode), rec = rec, lnP = res.lnP,
+                                                              z = res.z, logtau = buffer!(ws, :logtau))
+    res.Pgas .= exp.(lnP)
     st.stats["columns_failed"] = nfailed
     st.stats["align_total_pressure_Pa"] = Pt
     st.stats["align_extrapolated_columns"] = nb

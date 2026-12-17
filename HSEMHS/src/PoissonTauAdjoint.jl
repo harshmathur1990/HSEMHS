@@ -107,16 +107,17 @@ function interp_lt_vjp!(vbar, ltbar, ybar, v, lt, L)
 end
 
 """
-    hse_tau_vjp!(Xbar, ubar, zbar, lT, lt, tab, g, tape; mu=1.0, mass=false) -> Xbar
+    hse_tau_vjp!(Xbar, ubar, zbar, lT, lt, tab, g, tape; mu=1.0, mass=false, buf=nothing) -> Xbar
 
 Adjoint of `hse_tau_replay!` for the cotangents (ū, z̄) of its (ln P, z): adds ∂ℓ/∂(ln T) to `Xbar`. The substep state is
-(x, ln P, z); x restarts at the left end of every interval, so its cotangent does not cross intervals.
+(x, ln P, z); x restarts at the left end of every interval, so its cotangent does not cross intervals. `buf`: scratch
+(three vectors of length nt and the replay's substep states, two vectors) reused across columns, else allocated.
 """
-function hse_tau_vjp!(Xbar, ubar, zbar, lT, lt, tab, g, tape::HeunTape; mu = 1.0, mass = false)
+function hse_tau_vjp!(Xbar, ubar, zbar, lT, lt, tab, g, tape::HeunTape; mu = 1.0, mass = false, buf = nothing)
     nt = length(lt); ns = length(tape.k)
-    lnP = zeros(nt); z = zeros(nt); st = (Float64[], Float64[])
+    lnP, z, zr, st = buf === nothing ? (zeros(nt), zeros(nt), zeros(nt), (Float64[], Float64[])) : buf
     hse_tau_replay!(lnP, z, lT, lt, tab, g, tape; mu = mu, mass = mass, st = st)
-    zr = collect(Float64, zbar)                         # z_out = z_raw − interp(z_raw, lt, 0)
+    copyto!(zr, zbar)                                   # z_out = z_raw − interp(z_raw, lt, 0)
     k0, t0 = lt_bracket(lt, 0.0); S = sum(zbar)
     zr[k0] -= S * (1 - t0); zr[k0+1] -= S * t0
     lb = 0.0; zb = 0.0; xb = 0.0
@@ -171,11 +172,11 @@ end
 
 Adjoint of `logtau_mass` (all (nt, ny, nx)): adds ∂ℓ/∂(ln T) and ∂ℓ/∂(ln P) for the cotangent `lbar` of log10 τ.
 """
-function logtau_mass_vjp!(Xbar, Ybar, lbar, lT, lnP, lm, tab)
+function logtau_mass_vjp!(Xbar, Ybar, lbar, lT, lnP, lm, tab; scratch = () -> ntuple(_ -> zeros(size(lT, 1)), 6))
     nt, ny, nx = size(lT)
-    lnm = LN10 .* lm
     @cols i j nx ny begin
-        f = zeros(nt); fX = zeros(nt); fY = zeros(nt); τ = zeros(nt); fb = zeros(nt)
+        f, fX, fY, τ, fb, lnm = scratch()               # per chunk: five column vectors and LN10 .* lm
+        lnm .= LN10 .* lm
     end begin
         @inbounds begin
             for k in 1:nt
@@ -210,8 +211,8 @@ function gquantile_vjp(par, vals::Vector{Float64}, p::Real, qbar::Float64)
     h = (N - 1) * p + 1
     k1 = clamp(floor(Int, h), 1, max(1, N)); k2 = min(k1 + 1, max(1, N))
     a = Slab.gkth(par, [vals], [k1])[1]; b = Slab.gkth(par, [vals], [k2])[1]
-    wa = 1 - (h - k1); wb = h - k1
-    a == b && (wa += wb; wb = 0.0)
+    # one assignment each (the comprehension below captures them): a tie of the two order statistics takes both weights
+    wa = a == b ? (1 - (h - k1)) + (h - k1) : 1 - (h - k1); wb = a == b ? 0.0 : h - k1
     na = gsum(par, Float64(count(==(a), vals))); nb = b == a ? 1.0 : gsum(par, Float64(count(==(b), vals)))
     return [v == a ? qbar * wa / na : v == b ? qbar * wb / nb : 0.0 for v in vals]
 end
@@ -234,32 +235,33 @@ function align_ptot_vjp!(par, zbar, ubar, Xbar, Bbar, z_col, lnP, lT, Bx, By, Bz
         Bbar[3][k, j, i] += w * Bz[k, j, i] / (MU0 * D)
     end
     fixed = isfinite(ref)
-    bottoms = [lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]
-    fixed || (ref = gquantiles(par, [bottoms], 0.5)[1])
-    refbar = zeros(ny, nx)                             # per column: the columns of one x run on different threads
+    # the median's bottoms and per-column reference cotangents (the columns of one x run on different threads): median only
+    bottoms = fixed ? Float64[] : [lpt(nt, j, i) for j in 1:ny, i in 1:nx][:]
+    lref = fixed ? ref : gquantiles(par, [bottoms], 0.5)[1]   # one assignment: the threaded loop captures it
+    refbar = fixed ? zeros(0, 0) : zeros(ny, nx)
     @cols i j nx ny begin
         @inbounds begin
             zrb = -sum(@view zbar[:, j, i])                  # z_out = z_col − z_r
             lb = lpt(nt, j, i)
-            if lb < ref
+            if lb < lref
                 r, _, _, rX, rY, _, _, _, _, _ = H.state_d(tab, lT[nt, j, i], lnP[nt, j, i])
-                q = exp(r - lnP[nt, j, i]); d = (ref - lb) / (g * q)
+                q = exp(r - lnP[nt, j, i]); d = (lref - lb) / (g * q)
                 zbar[nt, j, i] += zrb
-                refbar[j, i] -= zrb / (g * q)
+                fixed || (refbar[j, i] -= zrb / (g * q))
                 lpt_vjp!(zrb / (g * q), nt, j, i)
                 Xbar[nt, j, i] += zrb * d * rX; ubar[nt, j, i] += zrb * d * (rY - 1)
             else
                 k = nt
-                while k > 1 && lpt(k - 1, j, i) >= ref
+                while k > 1 && lpt(k - 1, j, i) >= lref
                     k -= 1
                 end
                 if k == 1
                     zbar[1, j, i] += zrb
                 else
-                    l0 = lpt(k - 1, j, i); l1 = lpt(k, j, i); D = l1 - l0; θ = (ref - l0) / D
+                    l0 = lpt(k - 1, j, i); l1 = lpt(k, j, i); D = l1 - l0; θ = (lref - l0) / D
                     dz = z_col[k, j, i] - z_col[k-1, j, i]
                     zbar[k-1, j, i] += zrb * (1 - θ); zbar[k, j, i] += zrb * θ
-                    refbar[j, i] += zrb * dz / D
+                    fixed || (refbar[j, i] += zrb * dz / D)
                     lpt_vjp!(zrb * dz * (θ - 1) / D, k - 1, j, i)
                     lpt_vjp!(-zrb * dz * θ / D, k, j, i)
                 end
@@ -313,9 +315,9 @@ end
 """
 Adjoint of `lorentz_tau!` at the heights pr.z: for the cotangents L̄ (nt, ny, nx, the three components) returns (B̄x, B̄y,
 B̄z) and adds the height cotangent to `zb` (the curvilinear derivatives ∂/∂x|_z = ∂/∂x|_τ − ∂ₓz ∂_ray and the ray
-derivative depend on z).
+derivative depend on z). `names`: three `buf` names for (B̄x, B̄y, B̄z), else new arrays.
 """
-function lorentz_tau_vjp(pr::TP, Lxb, Lyb, Lzb, zb)
+function lorentz_tau_vjp(pr::TP, Lxb, Lyb, Lzb, zb; names = nothing)
     z = pr.z; par = pr.par; tx = pr.tx; ty = pr.ty; sl = inclined(pr); dims = size(z)
     zx = sddx!(buf(pr, :lv_zx, dims...), z, pr.dx, par); zy = sddy!(buf(pr, :lv_zy, dims...), z, pr.dy)
     Bx, By, Bz = pr.Bx, pr.By, pr.Bz
@@ -323,7 +325,8 @@ function lorentz_tau_vjp(pr::TP, Lxb, Lyb, Lzb, zb)
     fz = ntuple(c -> dzcol!(buf(pr, (:lv_fz1, :lv_fz2, :lv_fz3)[c], dims...), (Bx, By, Bz)[c], z), 3)
     fx = ntuple(c -> sddx!(buf(pr, (:lv_fx1, :lv_fx2, :lv_fx3)[c], dims...), (Bx, By, Bz)[c], pr.dx, par), 3)
     fy = ntuple(c -> sddy!(buf(pr, (:lv_fy1, :lv_fy2, :lv_fy3)[c], dims...), (Bx, By, Bz)[c], pr.dy), 3)
-    Bbx = similar(z); Bby = similar(z); Bbz = similar(z)
+    Bbx, Bby, Bbz = names === nothing ? (similar(z), similar(z), similar(z)) :
+                    (buf(pr, names[1], dims...), buf(pr, names[2], dims...), buf(pr, names[3], dims...))   # all written below
     xb = ntuple(c -> buf(pr, (:lv_xb1, :lv_xb2, :lv_xb3)[c], dims...), 3)     # f̄x, f̄y (slant folded in), f̄z per component
     yb = ntuple(c -> buf(pr, (:lv_yb1, :lv_yb2, :lv_yb3)[c], dims...), 3)
     zbc = ntuple(c -> buf(pr, (:lv_zb1, :lv_zb2, :lv_zb3)[c], dims...), 3)
@@ -365,14 +368,16 @@ function lorentz_tau_vjp(pr::TP, Lxb, Lyb, Lzb, zb)
 end
 
 """
-    resid_vjp(pr, u, c) -> NamedTuple
+    resid_vjp(pr, u, c; set = nothing) -> NamedTuple
 
 Φ at (u, c) (`evaluate!`, which sets pr's state) and its exact gradient in every input, in one reverse pass through the
 residuals: `ubar` (nt, ny, nx; nonzero on k ≥ kc, ln P at kc being fixed), `cbar` (ny, nx; the cut heights), `Xbar` (ln T),
 `Bbar` (3-tuple), `zrelbar` (kc, ny, nx; the fixed relative heights above the cut), and the layer sums of the residuals
 that the weights multiply, `Sc` (n1: Σ Rx² + Ry²) and `Sf` (n1 − 1: Σ R_z², with the vertical balance), global.
+`set` (a key of `RV_SETS`): the gradients go to that set's buffers of pr, overwritten by the next call with the same set,
+instead of new arrays (the Hessian–vector products of the CG iterations).
 """
-function resid_vjp(pr::TP, u, c)
+function resid_vjp(pr::TP, u, c; set::Union{Nothing,Symbol} = nothing)
     Φ, bad = evaluate!(pr, u, c)
     bad == 0 || H.invalid("resid_vjp: the state is outside the EOS table")
     nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
@@ -385,7 +390,10 @@ function resid_vjp(pr::TP, u, c)
             rz[m, j, i] = m < n1 ? 2 * wf[m] * pr.Rz[m, j, i] : 0.0
         end
     end
-    ub = zeros(nt, ny, nx); Xb = zeros(nt, ny, nx); zb = zbuf(pr, :rv_zb, nt, ny, nx); cb = zeros(ny, nx)
+    nm = set === nothing ? nothing : RV_SETS[set]
+    ub, Xb, cb = nm === nothing ? (zeros(nt, ny, nx), zeros(nt, ny, nx), zeros(ny, nx)) :
+                 (zbuf(pr, nm.ub, nt, ny, nx), zbuf(pr, nm.Xb, nt, ny, nx), reshape(zbuf(pr, nm.cb, 1, ny, nx), ny, nx))
+    zb = zbuf(pr, :rv_zb, nt, ny, nx)
     Lxb = zbuf(pr, :rv_Lxb, nt, ny, nx); Lyb = zbuf(pr, :rv_Lyb, nt, ny, nx); Lzb = zbuf(pr, :rv_Lzb, nt, ny, nx)
     Wb = zbuf(pr, :rv_Wb, n1, ny, nx); ab = zbuf(pr, :rv_ab, n1, ny, nx); eb = zbuf(pr, :rv_eb, n1, ny, nx)
     qb = zbuf(pr, :rv_qb, n1, ny, nx)
@@ -438,8 +446,8 @@ function resid_vjp(pr::TP, u, c)
     sddy!(t, ry, pr.dy); addlev!(ub, t)
     sddx!(t, tmap!(*, w, rx, pr.W), pr.dx, par); addlev!(zb, t)
     sddy!(t, tmap!(*, w, ry, pr.W), pr.dy); addlev!(zb, t)
-    Bb = lorentz_tau_vjp(pr, Lxb, Lyb, Lzb, zb)
-    zrelb = zeros(kc, ny, nx)
+    Bb = lorentz_tau_vjp(pr, Lxb, Lyb, Lzb, zb; names = nm === nothing ? nothing : (nm.Bx, nm.By, nm.Bz))
+    zrelb = nm === nothing ? zeros(kc, ny, nx) : zbuf(pr, nm.zrelb, kc, ny, nx)
     @cols i j nx ny begin
         @inbounds begin
             for k in 1:kc-1                              # z_k = c + zrel_k above the cut
@@ -468,17 +476,32 @@ end
 """Relative step of the central differences that give Hessian–vector and mixed products on the τ grid."""
 const HVP_STEP = Ref(1e-5)
 
-"""The unknowns of the τ-grid solve as one array (n1, ny, nx): slot 1 the cut heights c, slots 2… ln P below the cut."""
-function to_slots(pr::TP, cb, ub)
-    v = zeros(pr.n1, pr.ny, pr.nx)
+"""
+Buffer names of the result sets of `resid_vjp`, `to_slots` and `along` (`set`): the gradients of a Hessian–vector product
+(:hp, :hm), of the polish (:g), its line search (:ls), so that results alive at the same time do not share arrays.
+"""
+const RV_SETS = Dict(s => NamedTuple{(:ub, :Xb, :cb, :zrelb, :Bx, :By, :Bz, :slots, :u, :c)}(
+                         Tuple(Symbol("rv_", s, "_", f) for f in ("ub", "Xb", "cb", "zrelb", "Bx", "By", "Bz", "slots", "u", "c")))
+                     for s in (:g, :hp, :hm, :ls))
+
+"""The unknowns of the τ-grid solve as one array (n1, ny, nx): slot 1 the cut heights c, slots 2… ln P below the cut.
+`set`: into that set's buffer (`RV_SETS`) instead of a new array."""
+function to_slots(pr::TP, cb, ub; set::Union{Nothing,Symbol} = nothing)
+    v = set === nothing ? zeros(pr.n1, pr.ny, pr.nx) : buf(pr, RV_SETS[set].slots, pr.n1, pr.ny, pr.nx)
     v[1, :, :] .= cb
     @views v[2:end, :, :] .= ub[pr.kc+1:pr.nt, :, :]
     return v
 end
-"""(u, c) moved by ε along the slots v."""
-function along(pr::TP, u, c, v, ε)
-    u2 = copy(u); @views u2[pr.kc+1:pr.nt, :, :] .+= ε .* v[2:end, :, :]
-    return u2, c .+ ε .* v[1, :, :]
+"""(u, c) moved by ε along the slots v. `set`: into that set's buffers (`RV_SETS`) instead of new arrays."""
+function along(pr::TP, u, c, v, ε; set::Union{Nothing,Symbol} = nothing)
+    if set === nothing
+        u2 = copy(u); c2 = similar(c)
+    else
+        nm = RV_SETS[set]; u2 = copyto!(buf(pr, nm.u, size(u)...), u); c2 = reshape(buf(pr, nm.c, 1, size(c)...), size(c))
+    end
+    @views u2[pr.kc+1:pr.nt, :, :] .+= ε .* v[2:end, :, :]
+    @views c2 .= c .+ ε .* v[1, :, :]
+    return u2, c2
 end
 
 """
@@ -538,23 +561,40 @@ preconditioner, and the projection off the null direction (a uniform shift of ev
 """
 function tau_newton_ops(pr::TP, u, c; gauss_newton = false)
     par = pr.par
-    grad(uu, cc) = (g = resid_vjp(pr, uu, cc); to_slots(pr, g.cbar, g.ubar))
+    # one method (a default argument would make two, and a local function of several methods is boxed in hv!)
+    gradset = (uu, cc, set) -> (g = resid_vjp(pr, uu, cc; set = set); to_slots(pr, g.cbar, g.ubar; set = set))
+    grad = (uu, cc) -> gradset(uu, cc, nothing)
     nulls = c_nulls(pr); nn = [gsum(par, sum(N .^ 2)) for N in nulls]
-    proj!(v) = (for (N, n2) in zip(nulls, nn); a = gsum(par, sum(N .* @view v[1, :, :])) / n2; @views v[1, :, :] .-= a .* N; end; v)
+    function proj!(v)                                  # loops: no temporary per application (one per CG iteration)
+        for (N, n2) in zip(nulls, nn)
+            s = 0.0
+            @inbounds for i in axes(N, 2), j in axes(N, 1)
+                s += N[j, i] * v[1, j, i]
+            end
+            a = gsum(par, s) / n2
+            @inbounds for i in axes(N, 2), j in axes(N, 1)
+                v[1, j, i] -= a * N[j, i]
+            end
+        end
+        return v
+    end
     su = max(gmax(par, maximum(abs, @view u[pr.kc:pr.nt, :, :])), 1.0); sc = 1e5      # ln P and height scales
     function hv!(out, v)
         vm = max(gmax(par, maximum(abs, @view v[2:end, :, :])) / su, gmax(par, maximum(abs, @view v[1, :, :])) / sc)
         vm == 0 && return fill!(out, 0.0)
         if gauss_newton
             evaluate!(pr, u, c)
-            jx = similar(v); jy = similar(v); jz = similar(v)
-            Jop!(pr, jx, jy, jz, v); jx .*= pr.wc; jy .*= pr.wc; jz .*= vcat(pr.wf, 0.0)
+            jx = buf(pr, :hv_jx, size(v)...); jy = buf(pr, :hv_jy, size(v)...); jz = buf(pr, :hv_jz, size(v)...)
+            Jop!(pr, jx, jy, jz, v); jx .*= pr.wc; jy .*= pr.wc
+            @inbounds for i in axes(jz, 3), j in axes(jz, 2), m in axes(jz, 1)    # jz .*= vcat(pr.wf, 0.0)
+                jz[m, j, i] *= m < size(jz, 1) ? pr.wf[m] : 0.0
+            end
             JTop!(pr, out, jx, jy, jz); out .*= 2
             return out
         end
         ε = HVP_STEP[] / vm
-        up, cp = along(pr, u, c, v, ε); um, cm = along(pr, u, c, v, -ε)
-        out .= (grad(up, cp) .- grad(um, cm)) ./ (2ε)
+        up, cp = along(pr, u, c, v, ε; set = :hp); um, cm = along(pr, u, c, v, -ε; set = :hm)
+        out .= (gradset(up, cp, :hp) .- gradset(um, cm, :hm)) ./ (2ε)
         return out
     end
     Hop!(_, out, v) = proj!(hv!(out, v))
@@ -572,10 +612,10 @@ function tau_newton_ops(pr::TP, u, c; gauss_newton = false)
         pr.ereg .= 0.0; pr.ereg[1] = max(κc / 2, 0.0); pr.mlm = 0.0; pr.prec = :block
         colblocks!(pr)
         pr.ereg .= e0; pr.mlm = m0
-        Mop! = (_, out, r) -> (block_solve!(out, pr.blk, proj!(copy(r))); proj!(out))
+        Mop! = (_, out, r) -> (block_solve!(out, pr.blk, proj!(copyto!(buf(pr, :mop_r, size(r)...), r))); proj!(out))
     else
         setprec!(pr)
-        Mop! = (_, out, r) -> (Minv!(pr, out, proj!(copy(r))); proj!(out))
+        Mop! = (_, out, r) -> (Minv!(pr, out, proj!(copyto!(buf(pr, :mop_r, size(r)...), r))); proj!(out))
     end
     return (Hop! = Hop!, Mop! = Mop!, hv! = hv!, proj! = proj!, grad = grad, su = su, sc = sc, nulls = nulls, nn = nn)
 end
@@ -597,12 +637,12 @@ function tau_newton_polish!(pr::TP, u, c; steps = 5, cg_tol = 1e-10, cg_maxit = 
         (isfinite(dec) && dec > 0) || break
         α = 1.0
         while α > 1e-4
-            ut, ct = along(pr, u, c, δ, α)
+            ut, ct = along(pr, u, c, δ, α; set = :ls)
             evaluate!(pr, ut, ct)[1] < Φ && break
             α /= 2
         end
         α > 1e-4 || break
-        ut, ct = along(pr, u, c, δ, α); u .= ut; c .= ct; taken = it
+        ut, ct = along(pr, u, c, δ, α; set = :ls); u .= ut; c .= ct; taken = it
         dec < 1e-14 && break
     end
     evaluate!(pr, u, c)

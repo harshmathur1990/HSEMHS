@@ -546,7 +546,19 @@ adj = adjoint_embedded!(ws, bar)                               # collective; the
 adj.lnT, adj.Bx, adj.By, adj.Bz                                # ∂ℓ/∂ln T and ∂ℓ/∂B on the slab
 adj.status                                                     # :exact or :stationary; details in adj.info
 tan = tangent_embedded!(ws, dlnT; Bx = dBx, By = dBy, Bz = dBz)  # the forward derivative (column modes on τ and mass axes)
+adjoint_embedded!(ws, bar; out = adj); tangent_embedded!(ws, dlnT; out = tan)   # into the arrays of an earlier call
 ```
+
+* **Allocations.** A workspace keeps the buffers its solves, records, adjoints and tangents use (the input copy, the
+  record, the per-chunk scratch of the column loops, the residual-gradient sets of the Poisson Newton products), so once
+  warmed up the column modes allocate nothing that grows with the slab: with the references fixed, a column-hse-ltau solve
+  allocates 3 kB on one thread and 13 kB on eight (the task launches), the same on 11 × 12 and 24 × 18 columns, and the
+  adjoint and tangent the same with `out` (`test_adjoint.jl` checks it). The results they return are new arrays unless
+  `out` is given; `ws.res` is a workspace buffer, as before (`snapshot` keeps one). The median alignment reference and
+  layer scales gather values for their medians at every solve. The Poisson modes allocate per call and per thread (the
+  threaded kernels' task launches, a few thousand per solve; the column-block preconditioner per Gauss–Newton step).
+  Threaded loops compile their bodies on the calling task first (`Slab.compile_body!`): compiled by several threads at
+  once, Julia 1.12 at times kept them dynamic, boxing every column's arguments for the rest of the session.
 
 * **Column modes** (`:exact`): the derivative of the computation the solve made, with its discrete choices (RK4 substep
   counts, table cells, τ top-closure branch, alignment level and median column, interpolation brackets) fixed. The Heun
