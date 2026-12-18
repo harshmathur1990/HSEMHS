@@ -50,7 +50,7 @@ end
 """
     tau_column_vjp!(chibar, taubar, chi, z, method; mu=1.0) -> chibar
 
-Adjoint of `tau_column!` at `chi` with its top closure `method` frozen (design/adjoint/01): adds ∂ℓ/∂χ to `chibar` for
+Adjoint of `tau_column!` at `chi` with its top closure `method` frozen (HSEMHS-Scripts/design/adjoint/01): adds ∂ℓ/∂χ to `chibar` for
 the cotangent `taubar` of the returned `tau` (= τ/μ). z is the fixed axis.
 """
 function tau_column_vjp!(chibar::AbstractVector, taubar::AbstractVector, chi::AbstractVector, z::AbstractVector,

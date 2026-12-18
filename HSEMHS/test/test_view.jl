@@ -1,4 +1,4 @@
-# Viewing angle in the τ modes (design/tau/VIEWING_ANGLE_DESIGN.md §8): validation, μ = 1 is the vertical view
+# Viewing angle in the τ modes (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md §8): validation, μ = 1 is the vertical view
 # bitwise, plane-parallel μ is the vertical view on the shifted axis log τ + log10 μ, and the Jacobian of the inclined
 # geometry (adjoint and finite differences) at several angles.
 

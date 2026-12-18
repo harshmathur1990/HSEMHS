@@ -1,4 +1,4 @@
-# Adjoint of the height-grid column HSE (design/adjoint/02): the RK4 integration of `hse_column!` with the substep count
+# Adjoint of the height-grid column HSE (HSEMHS-Scripts/design/adjoint/02): the RK4 integration of `hse_column!` with the substep count
 # of every interval frozen (the solution `rk4_adaptive` returned), in the order the forward took the intervals.
 
 """Intervals of one `hse_column!` column in forward order: nodes (ka → kb), start height zs, the node whose ln P is the

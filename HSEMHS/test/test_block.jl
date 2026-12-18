@@ -1,4 +1,4 @@
-# Column-block preconditioner of mhs-poisson-ltau (design/tau/SOLVER_TIME_DESIGN.md D3b): the analytically assembled
+# Column-block preconditioner of mhs-poisson-ltau (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D3b): the analytically assembled
 # blocks equal the diagonal blocks of the operator (probed with unit vectors), the block solve inverts them, and solves
 # preconditioned with them (alone, and with the low-|k| Fourier modes added: D3c) converge.
 

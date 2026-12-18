@@ -35,12 +35,12 @@ Results and work counters (CG iterations, operator products) are unchanged by th
 (\code{scripts/run.jl}); the standalone $\tau$-grid driver raises it to \code{min(32, T)} around the solve; the embedded API
 leaves it to the caller.
 
-\textbf{Layout: one rank per NUMA domain.} A hyades node has 8 NUMA domains (Zen\,2 EPYC 7742: 16 cores each; Zen\,3 EPYC 7543:
+\textbf{Layout: one rank per NUMA domain.} The AMD EPYC nodes used here have 8 NUMA domains (Zen\,2 EPYC 7742: 16 cores each; Zen\,3 EPYC 7543:
 8 cores each), each with its own memory controller. A rank's arrays live in one domain (first touch by its main thread), so its
 threads share one controller: one rank of 16 threads in one domain is as fast as 64 threads unpinned. Run one rank per domain
 with its threads on that domain's cores; \code{test/scripts/numa\_bind.sh} pins rank $r$ of a node to domain
 $r \bmod$ \code{NUMA\_PER\_NODE} (\code{numactl --cpunodebind --membind}; local rank from MPICH or OpenMPI). Short
-\code{mhs-poisson-ltau} solve at $252^2$ (3 Gauss--Newton steps, no polish), hyades2 (Zen\,2):
+\code{mhs-poisson-ltau} solve at $252^2$ (3 Gauss--Newton steps, no polish), Zen\,2 node:
 \begin{center}\small
 \begin{tabular}{lc}
 \toprule
@@ -56,7 +56,7 @@ Full solves (polish 3, the adjoint benchmark's settings), one Zen\,3 node, 8 ran
 12.8 / 2.2\,s (was 281 / 9.5\,s). Most of the $\tau$ and mass-axis time is the polish (3 Newton steps, CG to $10^{-10}$).
 
 \textbf{Across nodes.} MPI.jl's bundled MPICH has no InfiniBand provider and runs over TCP (151\,$\mu$s one-way latency on the
-IPoIB interface); across hyades nodes it gave no gain. \code{test/scripts/poisson\_scaling\_ompi.sh} runs over InfiniBand:
+IPoIB interface); across nodes it gave no gain. \code{HSEMHS-Scripts: HSEMHS/test/scripts/poisson\_scaling\_ompi.sh} runs over InfiniBand:
 OpenMPI 5.0.8 built against the nodes' UCX (\code{--with-ucx=/usr --without-hcoll}, with plain \code{gcc}), a Julia environment
 whose MPI.jl uses it (\code{MPIPreferences} system binary; HDF5.jl on the system's serial libhdf5, since HDF5\_jll's OpenMPI build
 loads a second libmpi), \code{mpiexec --mca pml ucx}, one rank per domain through \code{numa\_bind.sh}; ping-pong 1.2\,$\mu$s one
@@ -76,7 +76,7 @@ The work is the same on every layout (76 CG iterations, 6 evaluations). The poli
 do not (2.6\,s on 1 node, 4.0\,s on 8): a profile of rank 0 on 8 nodes spends their CG almost entirely in MPI, in the
 \code{Alltoallv} of the preconditioner's transposes ($\sim$13\,ms each) and the scalar reductions of CG ($\sim$5\,ms each). Whether
 that is the collectives at 64 ranks or waiting on slower ranks has not been separated (open). Report:
-\code{HSEMHS/reports/poisson\_parallel.md}.
+\code{HSEMHS-Scripts: HSEMHS/reports/poisson\_parallel.md}.
 
 \textbf{Reproducibility.} Medians are exact, but sums are reduced in a rank-dependent order, so results on different rank counts
 agree to rounding, and an unconverged iterative solve can amplify that along its path. The column modes have no such

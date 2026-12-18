@@ -1,7 +1,6 @@
 # full-mhs-z: the full staggered MHS joint Gauss–Newton solve (P and B) on the height grid, M5i settings: uniform
 # σ_B = 5 G, no trust radius (line search), stop on |ΔΦ|/Φ < 1e-6 over 3 consecutive accepted iterations.
 # run.output is the run directory (logs, history.csv, checkpoints atmosphere_A/B.h5, atmosphere_final.h5).
-# Multi-node (hyades): see config/modes/README.md.
 [run]
 mode = "full-mhs-z"
 output = "out/modes/full-mhs-z"

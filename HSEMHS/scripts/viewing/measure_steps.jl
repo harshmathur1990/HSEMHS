@@ -1,5 +1,5 @@
 #=
-Solver-time measurements for mhs-poisson-ltau (design/tau/SOLVER_TIME_DESIGN.md §3): the standalone solve of
+Solver-time measurements for mhs-poisson-ltau (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md §3): the standalone solve of
 scripts/run.jl (column HSE in τ, aligned, then PoissonTau.solve_tau), with the state of the solved levels saved after
 every step up to step 40 and every 10th step after that, for accuracy against the step count.
 
@@ -89,7 +89,7 @@ function main(path, outdir, mu_s, az_s, geom, kv...)
                             "input" => abspath(path), "input_bytes" => filesize(path), "input_lt_sum" => sum(lt),
                             "input_content_sums" => vcat([H.gsum(par, sum(Float64, A)) for A in (T, Bx, By, Bz)], sum(x), sum(y)),
                             "boundary" => boundary)
-    if startswith(start, "truth:")                  # the truth-derived state (design/CODEX_REVIEW_solver_time_round3)
+    if startswith(start, "truth:")                  # the truth-derived state (HSEMHS-Scripts/design/CODEX_REVIEW_solver_time_round3)
         tf = h5open(start[7:end], "r")
         isapprox(read(tf["logtau500"]), lt; rtol = 1e-6) || error("start: the truth's τ axis differs from the input's")
         gi = H.owned_x(par)

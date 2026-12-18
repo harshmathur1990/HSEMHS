@@ -46,7 +46,7 @@ end
 # no reduction in its values (bitwise), the τ column path only the alignment median and the gauge mean. The Poisson
 # solves amplify rounding differences through their step acceptance, so they are checked on the converged 11x12 window;
 # on the 24x18 window (a non-periodic crop: z stops at max_steps, τ is step-path sensitive) the differences are
-# recorded, not asserted (reports/embedding_api_gate.md).
+# recorded, not asserted (HSEMHS-Scripts/HSEMHS/reports/embedding_api_gate.md).
 const RANK_TOL = Dict(:column_hse_z => 0.0, :column_hse_ltau => 1e-11, :mhs_poisson_z => 1e-9, :mhs_poisson_ltau => 1e-9)
 asserted(mode, tag) = !(H.poisson_mode(mode) && tag == "24x18")
 

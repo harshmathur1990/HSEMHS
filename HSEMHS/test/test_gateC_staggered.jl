@@ -119,7 +119,7 @@ end
     @test seen
     @test d1[1] <= 1e-3 * d0[1]
     # Ã checkerboards: at ε = 1e-3 the start is Lorentz-dominated, so `mhs_solve!` takes the B-first path (a
-    # plain joint solve drags u toward vacuum there; reports/M6d_step2.md). The
+    # plain joint solve drags u toward vacuum there; HSEMHS-Scripts/HSEMHS/reports/M6d_step2.md). The
     # solve ends at the round-off floor, where the line search fails (`stalled`), so the floor is
     # checked through Φ instead of the status (accepted deviation from D9b §4).
     # ε = 1e-5 stays below |L|/S = 1 (plain path); ε = 1e-3 is Lorentz-dominated (B-first)

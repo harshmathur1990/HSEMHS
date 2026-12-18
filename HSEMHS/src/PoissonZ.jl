@@ -1,4 +1,4 @@
-# run.mode = "mhs-poisson-z": Poisson-type pressure step on the height grid (from scripts/poisson/poisson_core.jl).
+# run.mode = "mhs-poisson-z": Poisson-type pressure step on the height grid (from HSEMHS-Scripts/HSEMHS/scripts/poisson/poisson_core.jl).
 #
 # T and B are fixed; only the pressure changes. Below z_cut, u = ln P minimises
 #     Φ = Σ_centres w H̄² (R_x² + R_y²) + Σ_z-faces h H̄² R_z²,     R = F/P = −∇u − ẑ/H(T, P) + J×B/P,

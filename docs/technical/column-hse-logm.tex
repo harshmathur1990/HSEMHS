@@ -49,7 +49,7 @@ and mass axes converge to one atmosphere as the levels are refined (second order
 viewing angle; file input in SI and cgs and the output. \code{mpi/mpi\_view.jl} on 2--4 ranks; \code{test\_adjoint.jl},
 \code{mpi/mpi\_adjoint.jl}.
 \item $504^2\times76$ Bifrost cube, one rank $\times$ 64 threads, 14\,s wall; $z(\tau{=}1)$ rms 56.5\,km against the snapshot, Wilson
-depression $-61.7$\,km (snapshot $-77.9$\,km), rms $\Delta\ln P$ 0.091 (\code{HSEMHS/reports/logm\_2026-11-02}). $252^2\times96$: solve
+depression $-61.7$\,km (snapshot $-77.9$\,km), rms $\Delta\ln P$ 0.091 (\code{HSEMHS-Scripts: HSEMHS/reports/logm\_2026-11-02}). $252^2\times96$: solve
 0.36\,s, adjoint 0.63\,s on one rank of 64 threads.
 \item Tested on the full cube only at $\mu=1$, on one snapshot, with $m$ from the snapshot's true $\rho$ and $P$.
 \end{itemize}

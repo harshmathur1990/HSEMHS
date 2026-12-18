@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Build input-mhs-hse.nc: the minimal input file for the column_hse and mhs modes
-(HSE_MHS_FINAL_SPEC.md) from the full Bifrost en024048_hion snapshot.
+from the full Bifrost en024048_hion snapshot.
 
 Contents (and nothing else):
   datasets : x [NX], y [NY], z [NZ]  (m; z strictly decreasing, top first)
@@ -11,15 +11,15 @@ Contents (and nothing else):
 Array convention: C/Python order (x, y, z) with T[:, :, 0] = TOP of the atmosphere.
 (Julia HDF5.jl sees the reversed shape (z, y, x); permutedims(A, (3, 2, 1)) on load.)
 
-Run:  /Users/harshm/env/bin/python3 make_input_mhs_hse.py
+Run (from HSEMHS/):  python3 scripts/inputs/make_hse_input.py --src SNAPSHOT.nc --out ../IO/input-mhs-hse.nc
 """
 import argparse, os, re, sys, datetime
 import numpy as np
 import h5py
 
 ap = argparse.ArgumentParser()
-ap.add_argument("--src", default="/Users/harshm/Documents/WorkRepo/MHS/IO/BIFROST_en024048_hion_0_504_0_504.nc")
-ap.add_argument("--out", default="/Users/harshm/Documents/WorkRepo/MHS/IO/input-mhs-hse.nc")
+ap.add_argument("--src", default="../IO/BIFROST_en024048_hion_0_504_0_504.nc")
+ap.add_argument("--out", default="../IO/input-mhs-hse.nc")
 ap.add_argument("--zmin", type=float, default=-0.5e6, help="lowest height kept [m]")
 ap.add_argument("--zmax", type=float, default=3.0e6, help="highest height kept [m]")
 args = ap.parse_args()

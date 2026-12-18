@@ -58,7 +58,7 @@ const CONFIG_SCHEMA = [
         "H_max_m" => 5.0e6,
         "mu" => 1.0,                   # deprecated alias of view.mu (height modes, plane-parallel)
     ],
-    "view" => [                      # viewing angle (design/tau/VIEWING_ANGLE_DESIGN.md); not for full-mhs-z
+    "view" => [                      # viewing angle (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md); not for full-mhs-z
         "mu" => 1.0,                   # cos θ of the line of sight, 0 < mu ≤ 1
         "azimuth_deg" => 0.0,          # φ, from +x toward +y (used by geometry = "inclined")
         "geometry" => "plane_parallel",# plane_parallel | inclined (all fixed-B modes; height modes: affects τ only)
@@ -114,7 +114,7 @@ const CONFIG_SCHEMA = [
         "anchor_w" => 1.0,             # z: weight of the mean-ln P anchor on the bottom plane
         "dc_cap_m" => 3.0e5,           # ltau: largest change of a column's height per step (whole-step scaling)
         "lm_mu0" => 0.0,               # ltau: initial Levenberg–Marquardt damping
-        # ltau solver controls (design/tau/SOLVER_TIME_DESIGN.md); hashed only when not at their default
+        # ltau solver controls (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md); hashed only when not at their default
         "lm" => "alpha",               # damping update: alpha (from the line-search scale) | gain (gain ratio) | fixed
         "forcing" => "fixed",          # CG accuracy: fixed (cg_tol, cg_maxit) | ew (Eisenstat–Walker in [eta_min, eta_max], cap cg_cap)
         "cg_cap" => 200,
