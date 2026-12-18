@@ -11,7 +11,7 @@ BLAS.set_num_threads(1)     # HSEMHS no longer sets this on load (the caller own
 
 const H = HSEMHS
 const FIX = joinpath(@__DIR__, "fixtures")
-const PY = get(ENV, "HSEMHS_PYTHON", "/Users/harshm/env/bin/python3")
+const PY = get(ENV, "HSEMHS_PYTHON", "python3")
 
 # fixtures are produced by the Python oracle script (needs numpy + h5py)
 if !isfile(joinpath(FIX, "good.nc"))

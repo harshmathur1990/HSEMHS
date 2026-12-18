@@ -1,4 +1,4 @@
-# τ₅₀₀ along inclined rays on the height grid (design/tau/VIEWING_ANGLE_DESIGN.md §5). A ray reaching the observer is
+# τ₅₀₀ along inclined rays on the height grid (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md §5). A ray reaching the observer is
 # x = ξ + t_x z, y = η + t_y z (t = tan θ (cos φ, sin φ)) through its footprint (ξ, η), which lies on the same regular
 # grid as (x, y). Shear: χ on every level k is shifted to the footprint grid, χ̃(ξ, η, z_k) = χ(ξ + t_x z_k, η + t_y z_k),
 # by periodic bilinear interpolation (positive, so τ stays monotonic); each footprint column is integrated as a vertical
@@ -72,7 +72,7 @@ function inclined_tau!(tau, zt1, ttm, par::ParCtx, chi, z, dx, dy, mu, t; top::S
     return tau
 end
 
-# ---- adjoint (design/adjoint/01) -------------------------------------------------------------------------------------
+# ---- adjoint (HSEMHS-Scripts/design/adjoint/01) -------------------------------------------------------------------------------------
 
 """Transpose of `shear_levels` (collective): Ā = Sᵀ Ō for the shift s·(t_x z_k/dx, t_y z_k/dy). Each rank scatters its
 owned entries of Ō into a global plane with the bilinear weights of `pbilin`; the planes are summed over the ranks and

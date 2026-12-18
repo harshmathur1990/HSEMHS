@@ -1,5 +1,5 @@
 # run.mode = "column-hse-ltau" and "mhs-poisson-ltau": atmospheres given on a log10 τ500 grid (inversion output), from
-# scripts/poisson/poisson_tau.jl (column HSE in τ) and scripts/poisson/poisson_tau_direct.jl (the direct Poisson solve).
+# HSEMHS-Scripts/HSEMHS/scripts/poisson/poisson_tau.jl (column HSE in τ) and HSEMHS-Scripts/HSEMHS/scripts/poisson/poisson_tau_direct.jl (the direct Poisson solve).
 #
 # Column HSE in τ: d ln P/d ln τ = g τ ρ/(χ P), dz/d ln τ = −τ/χ, integrated down from the top (P = g τ ρ/χ there) with
 # adaptive Heun substeps (ln P changes ≤ 0.05 per substep), no limit on the rise of ln P (with P = g m this is
@@ -16,7 +16,7 @@
 # preconditioned per horizontal Fourier mode by the layer-median operator A + |k|² B, diagonalised once per step.
 # Arrays are (τ, y, x) slabs in x; every reduction is global (Slab.jl).
 #
-# Viewing angle (design/tau/VIEWING_ANGLE_DESIGN.md): the axis is τ along the line of sight, μ = cos θ. Heights use
+# Viewing angle (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md): the axis is τ along the line of sight, μ = cos θ. Heights use
 # dz = −μ τ/χ d ln τ in both geometries, and column HSE along the ray has d ln P/d ln τ = μ g τ ρ/(χ P). The inclined
 # geometry treats each column as a slanted ray x = ξ + t_x z, y = η + t_y z (t = tan θ (cos φ, sin φ)) at its footprint
 # (ξ, η): ∂_z|_(x,y) = ∂_ray − t·∇_h in the Lorentz force, and the column balance is the one along the ray,
@@ -791,7 +791,7 @@ end
 """Preconditioner at the current state and regularisation of `pr`: :fourier, the layer-median operator A + s² B per
 horizontal mode, diagonalised (M⁻¹ = Qᵀ diag(1/(1 + s²λ)) Q); :block, the exact column blocks (block Jacobi);
 :hybrid, both added, the Fourier part on the modes |k| ≤ klow only (the large scales, which block Jacobi cannot
-propagate and which barely show in the residual: design/tau/SOLVER_TIME_DESIGN.md D3c). With Marquardt damping
+propagate and which barely show in the residual: HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D3c). With Marquardt damping
 (mlm > 0) the Fourier part adds mlm × the layer medians of diag(JᵀWJ) unless `pr.fdamp` is false."""
 function setprec!(pr::TP)
     pr.prec == :fourier || colblocks!(pr)
@@ -859,7 +859,7 @@ end
 """
     colblocks!(pr)
 
-Block-Jacobi preconditioner (design/tau/SOLVER_TIME_DESIGN.md D3b): the diagonal blocks Σ_R J_RPᵀ W J_RP + diag(ereg)
+Block-Jacobi preconditioner (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D3b): the diagonal blocks Σ_R J_RPᵀ W J_RP + diag(ereg)
 of JᵀWJ + ereg, one n₁ × n₁ block per column P, assembled from the Jacobian coefficients of the evaluated state and
 Cholesky-factored into pr.blk. The rows R that depend on column P are its own and, through the centred differences
 (no self term), those of its four horizontal neighbours: ∂_x of ln P and of the heights, X = ∂_xδz and Y = ∂_yδz in the
@@ -1029,7 +1029,7 @@ end
 """
     warm_start!(u, z0, kc, uprev, cprev[, ucol, zcol])
 
-Start of a solve from a previous solution (design/tau/SOLVER_TIME_DESIGN.md D4): `u`, `z0` are the new column HSE
+Start of a solve from a previous solution (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4): `u`, `z0` are the new column HSE
 (levels above the cut and ln P at the fixed cut level kc are kept); `uprev` = ln P on levels kc … nt and `cprev` the
 cut heights of the previous solution. Without `ucol`, ln P below the cut is the previous one shifted per column by the
 change of ln P at the cut level, and the heights above the cut are moved as a block onto the previous cut height (D4a).
@@ -1174,7 +1174,7 @@ eos_str(e) = e.total == 0 ? "none" :
              e.worst.T, e.worst.lnP, e.worst.dist, e.Y..., e.worst.du)
 
 """
-Stop qualification at the evaluated state of `pr` (design/CODEX_REVIEW_solver_time_round2_2026-10-28.md, finding 1):
+Stop qualification at the evaluated state of `pr` (HSEMHS-Scripts/design/CODEX_REVIEW_solver_time_round2_2026-10-28.md, finding 1):
 an interval for the regularised Gauss–Newton decrement d = bᵀA⁻¹b / Φ, A = JᵀWJ + D, D = diag(ereg0) > 0, b = −JᵀWR.
 For any approximate solution x with r = b − Ax, L = 2bᵀx − xᵀAx ≤ bᵀA⁻¹b ≤ U = L + rᵀD⁻¹r (the missing term is
 rᵀA⁻¹r and A ⪰ D). This bounds the regularised metric (H + D, not H alone), not heights or global optimality.
@@ -1272,10 +1272,10 @@ check at the returned state) and seconds (`step_s`, `qual_s`, `final_s`, `total_
 is log10 m along the line of sight, `logtau_cut` the cut on it; z0 is gauged by the caller (`gauge!` with `logtau_mass`).
 `on_step(s, u, z, info)` (diagnostics) is called after every accepted step with the state (z not yet gauged) and
 `info = (phi, pred, cg_its, cg_rel, alpha, seconds)`; `pred` is the step's predicted relative decrease δ·(−JᵀWR)/Φ.
-`stop = :gn` (design/tau/SOLVER_TIME_DESIGN.md D1) stops instead when `pred` < gn_tol on gn_consec consecutive
+`stop = :gn` (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D1) stops instead when `pred` < gn_tol on gn_consec consecutive
 accepted steps: no Gauss–Newton step could lower Φ by more than that fraction (scale-free; independent of the tail).
 `balance` (inclined geometry only): :vertical (default, D0) or :ray (the column residual along the ray).
-D2 (design/tau/SOLVER_TIME_DESIGN.md): `lm = :gain` sets the damping from the gain ratio ρ = actual / model decrease of
+D2 (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md): `lm = :gain` sets the damping from the gain ratio ρ = actual / model decrease of
 the accepted step (model 2α g·δ − α²‖Jδ‖²_W, g = −JᵀWR): ρ > 0.75 lowers μ ×3, ρ < 0.25 raises it to max(4μ, 1);
 `lm = :alpha` is the earlier rule (from the line-search length); `lm = :fixed` keeps μ = lm_mu0 (raised only when no
 step decreases Φ; with `damping = :marquardt` and `cap_frac = 0`: fixed Marquardt damping, no cap retries). `forcing = :ew` sets the CG tolerance from the outer

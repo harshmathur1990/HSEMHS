@@ -1,4 +1,4 @@
-# Adjoint of the Poisson step on the height grid (design/adjoint/03): the implicit-function derivative of the stationary
+# Adjoint of the Poisson step on the height grid (HSEMHS-Scripts/design/adjoint/03): the implicit-function derivative of the stationary
 # point of Φ(u; ln T, L) under the anchor constraint (the mean of u over the anchor cells held at its start value), the
 # transposes of R with respect to ln T and the Lorentz force, of J×B with respect to B, and of the hydrostatic
 # continuation above z_cut. Included in module PoissonZ.
@@ -121,7 +121,7 @@ function continuation_vjp!(Xb, ub, lT, u, z, tab, g, kc)
 end
 
 """
-Implicit-function adjoint of the solved region (design/adjoint/03): for the cotangent ūR of u on the solved levels at the
+Implicit-function adjoint of the solved region (HSEMHS-Scripts/design/adjoint/03): for the cotangent ūR of u on the solved levels at the
 returned state u, returns (X̄R, L̄x, L̄y, L̄z, ū0) — the cotangents of ln T and L on the solved levels and of the start ln P
 (through the weights' median columns and the anchor constraint) — and the CG outcome. `gauss_newton = true` replaces
 the Hessian by its Gauss–Newton part.
@@ -228,7 +228,7 @@ end
 """
     newton_polish!(pr, u, u0; steps = 5, cg_tol = 1e-10, cg_maxit = 1000) -> (steps, decrement)
 
-Brings the solve's u to the stationary point that the adjoint differentiates (design/adjoint/03): the anchor-cell mean of
+Brings the solve's u to the stationary point that the adjoint differentiates (HSEMHS-Scripts/design/adjoint/03): the anchor-cell mean of
 u back at that of the start u0 (a uniform shift), then Newton steps on Φ with the exact Hessian in the subspace that keeps
 it, each backtracked on Φ. Returns the steps taken and the last relative Newton decrement ½ GᵀΔ/Φ.
 """

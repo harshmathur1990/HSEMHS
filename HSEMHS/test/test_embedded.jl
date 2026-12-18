@@ -239,7 +239,7 @@ include("embedded_helpers.jl")
     end
 
     @testset "allocations per warmed-up solve" begin
-        # budget in units of one local volume of Float64 (nk·ny·nx·8 bytes); see reports/embedding_api_gate.md. The
+        # budget in units of one local volume of Float64 (nk·ny·nx·8 bytes); see HSEMHS-Scripts/HSEMHS/reports/embedding_api_gate.md. The
         # threaded kernels allocate per-thread scratch (column chunks, FFT line buffers), so the budget is a + b·threads,
         # fitted on the 24x18 fixtures at 1, 4, 8 and 16 threads (Julia 1.13.1, 29 Oct 2026; at 4 threads the gate's
         # 1.8 / 4.7 / 1114 / 20282) and × 1.5; the Poisson kernels allocate temporaries every CG iteration. mhs_poisson_z

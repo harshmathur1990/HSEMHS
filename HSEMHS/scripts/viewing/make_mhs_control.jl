@@ -1,5 +1,5 @@
 #=
-Known-equilibrium control for mhs-poisson-ltau (design/CODEX_REVIEW_solver_time_round4_2026-10-29.md, priorities 1–3): an
+Known-equilibrium control for mhs-poisson-ltau (HSEMHS-Scripts/design/CODEX_REVIEW_solver_time_round4_2026-10-29.md, priorities 1–3): an
 exact 2-D magnetostatic atmosphere (x periodic, invariant in y) mapped onto inclined rays the way make_slanted_tau.jl
 maps Bifrost, but from analytic fields on a fine height grid. The equations are exact; the reference, f and the ray
 optical depths are numerical (RK4, linear interpolation, the τ quadrature of Tau.tau_column!), with their own

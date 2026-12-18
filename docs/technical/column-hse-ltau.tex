@@ -91,7 +91,7 @@ the $504^2\times95$ cube on one node.
 \code{solve\_embedded!(ws, lnT, \dots; lnne)} (embedding only) takes $n_e$ as the truth: at every level $P$ is the pressure at
 which the EOS gives that $n_e$ at that $T$ (\code{lnP\_from\_lnne}), $\rho$ and $\chi_{500}$ follow, $z=\int\mu\,d\tau/\chi_{500}$
 gauged to mean $z(\tau{=}1)=0$; no hydrostatic integration, $\B$ and the alignment unused; forward only (no adjoint). With
-\code{eos.model = "nlte"} every call uses the NLTE table (WittBifrostEOS's NLTE correction; README, ``NLTE equation of state'').
+\code{eos.model = "nlte"} every call uses the NLTE table (WittBifrostEOS's NLTE correction; manual, Configuration).
 
 \input{common/parallel.tex}
 
@@ -137,7 +137,7 @@ and 0.05 (max) per column.
 (NLTE table), \code{test\_adjoint.jl}, \code{mpi/mpi\_adjoint.jl} (Sect.~\ref{sec:adjointapi}).
 \item Timing: $504^2\times95$ cube at $\mu$ 1, 0.5, 0.3, 0.2, 53--54\,s on one node (3 ranks $\times$ 32 threads, 2.9\,GB per rank,
 29 Oct 2026, mostly start-up and I/O); the solve alone at $252^2\times96$ 0.37\,s on one rank of 64 threads (25 Nov 2026).
-\item Consistent $\tau$ inputs ($252^2$, \code{HSEMHS/reports/paper\_252\_2026-11-10}): $z(\tau{=}1)$ rms against the snapshot
+\item Consistent $\tau$ inputs ($252^2$, \code{HSEMHS-Scripts: HSEMHS/reports/paper\_252\_2026-11-10}): $z(\tau{=}1)$ rms against the snapshot
 20.7\,km ($\mu=1$), 21.6\,km ($\mu=0.707$), 23.2\,km ($\mu=0.5$); magnetic depression $-56.8$\,km against Bifrost's $-76.7$\,km.
 \end{itemize}
 \end{document}

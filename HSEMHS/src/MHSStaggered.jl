@@ -1059,7 +1059,7 @@ end
 Plain joint L-BFGS, or B-first continuation (Ã relaxed with v frozen, then joint) when the start is
 Lorentz-dominated: some layer has median |L|/S > `lorentz_bfirst` (M5, user decision 17 Oct 2026).
 Only B can remove such a residual; the joint direction is then dominated by the vacuum direction in
-u, which caps the step and leaves B unchanged (reports/M5a_realdata.md). Low β alone is not the
+u, which caps the step and leaves B unchanged (HSEMHS-Scripts/HSEMHS/reports/M5a_realdata.md). Low β alone is not the
 test: a uniform or potential field has β ≪ 1 and L = 0, and B-first then pushes the column-HSE
 pressure error into a soft B mode (C1b/C3 references: 1.3e-9 T instead of 3e-13 T).
 """

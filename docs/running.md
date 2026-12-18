@@ -35,8 +35,13 @@ BLAS runs on one thread (set by `scripts/run.jl`); `mhs-poisson-ltau` raises it 
 ### Across nodes
 
 MPI.jl's bundled MPICH has no InfiniBand support and runs over TCP, which gives no gain across nodes. For multi-node runs
-configure MPI.jl for a system MPI built with InfiniBand (UCX) through `MPIPreferences`; an example for OpenMPI 5 is in
-`test/scripts/poisson_scaling_ompi.sh`. The Gauss–Newton steps of the Poisson modes do not scale beyond about two nodes,
+configure MPI.jl for a system MPI built with InfiniBand (UCX) and launch with that MPI's `mpiexec`:
+
+```sh
+julia --project=. -e 'using MPIPreferences; MPIPreferences.use_system_binary()'   # with the system MPI on PATH
+```
+
+The Gauss–Newton steps of the Poisson modes do not scale beyond about two nodes,
 so one node is usually the best choice for maps up to a few hundred pixels across.
 
 ## The log

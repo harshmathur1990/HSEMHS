@@ -1,4 +1,4 @@
-# M5: block alternation for real data (user decision 17 Oct 2026; reports/M5a_realdata.md), revised after
+# M5: block alternation for real data (user decision 17 Oct 2026; HSEMHS-Scripts/HSEMHS/reports/M5a_realdata.md), revised after
 # the Codex reviews (CODEX_REVIEW_M5.md, CODEX_REVIEW_M5_FOLLOWUP.md; CLAUDE_RESPONSE_CODEX_M5.md).
 #
 #   Ã block: L-BFGS on (Ã, b̄) with v frozen.

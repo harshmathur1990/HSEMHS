@@ -32,7 +32,7 @@ need $\rho$ only; in the Jacobian the opacity derivative $\partial\ln\chi/\parti
 \begin{itemize}
 \item \code{test\_logm.jl} (``Jacobian on the mass axis'' at $(\mu,\phi)$ = (1, 0), (0.6, 45$^\circ$), (0.25, 120$^\circ$); ``Poisson
 solve''; viewing angle), \code{mpi/mpi\_view.jl}, \code{test\_adjoint.jl}, \code{mpi/mpi\_adjoint.jl}.
-\item $504^2\times76$ cube, one rank $\times$ 64 threads (\code{HSEMHS/reports/logm\_cut\_2026-11-03}): at the default cut 5 steps,
+\item $504^2\times76$ cube, one rank $\times$ 64 threads (\code{HSEMHS-Scripts: HSEMHS/reports/logm\_cut\_2026-11-03}): at the default cut 5 steps,
 converged, 167\,s; $z(\tau{=}1)$ rms 19.3\,km, correlation 0.778, Wilson depression $-82.5$\,km (snapshot $-77.9$\,km), rms
 $\Delta\ln P$ 0.069. Cuts $-2\ldots+0.5$ agree within 0.3\,km in $z(\tau{=}1)$ rms; $-3$ ends \code{max\_iter} at 25 steps.
 \item $252^2$ (\code{IO/tau252/input\_logm\_mu1.0.nc}, \code{paper\_252\_2026-11-10}): 6 steps, converged; $z(\tau{=}1)$ rms

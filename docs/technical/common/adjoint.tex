@@ -2,7 +2,7 @@
 % \input by each mode document (after \adjointcolumntrue or \adjointpoissontrue, see ../preamble.tex).
 \section{Adjoint (embedded API)}\label{sec:adjointapi}
 The cotangents of a solve's outputs pulled back to its inputs ($\ln T$ and the cell-centred $\B$), at a cost independent of
-how many inputs a caller varies. Design and decisions: \code{design/adjoint/}; results: \code{HSEMHS/reports/adjoint\_phase1-3.md},
+how many inputs a caller varies. Design and decisions (in HSEMHS-Scripts): \code{design/adjoint/}; results: \code{HSEMHS/reports/adjoint\_phase1-3.md},
 \code{adjoint\_phase4-6.md}. Code: \code{src/Adjoint.jl} (API), \code{src/ColumnHSEAdjoint.jl}, \code{src/PoissonTauAdjoint.jl},
 \code{src/PoissonZAdjoint.jl}, \code{src/Tau.jl}, \code{src/ViewTau.jl}; the table derivatives are WittBifrostEOS's \code{state\_d}.
 {\footnotesize\begin{verbatim}
@@ -66,7 +66,7 @@ mhs-poisson-logm, default solver + polish & $3.5\times10^{-9}$ & $3.9\times10^{-
 \bottomrule
 \end{tabular}
 \end{center}
-\textbf{Cost} (252$^2$ columns, one rank $\times$ 64 threads, hyades5, \code{test/scripts/adjoint\_benchmark.jl}; the column
+\textbf{Cost} (252$^2$ columns, one rank $\times$ 64 threads, AMD EPYC node, \code{HSEMHS-Scripts: HSEMHS/test/scripts/adjoint\_benchmark.jl}; the column
 times vary by about 30\,\% between runs):
 \begin{center}\small
 \begin{tabular}{lccc}

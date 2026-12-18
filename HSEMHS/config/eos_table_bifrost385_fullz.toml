@@ -3,7 +3,7 @@
 # (which built the superseded cache/eos_table.h5, T to 1.613 MK, log10 P -10.50 .. 14.51).
 [run]
 mode = "eos_table"
-output = "reports/gate1_table_fullz.h5"
+output = "out/gate1_table_fullz.h5"
 overwrite = true
 
 [input]
