@@ -132,31 +132,31 @@
         @test fl[] == :nonfinite_start && k == 0 && rel == Inf
         # EOS domain: the fraction to the table boundary along δ, and the cells evaluate! rejects, by kind
         dd = zero(b); dd[2:end, :, :] .= 1.0
-        Yhi = tab.Y[end] - 2PT.EPS_PROBE; umax = maximum(lnP[pr.kc+1:end, :, :])
+        M = PT.FEAS_MARGIN; Yhi = tab.Y[end] - M; umax = maximum(lnP[pr.kc+1:end, :, :])
         @test PT.feas_scale(pr, lnP, dd) ≈ Yhi - umax
-        @test PT.feas_scale(pr, lnP, -dd) ≈ minimum(lnP[pr.kc+1:end, :, :]) - (tab.Y[1] + 2PT.EPS_PROBE)
+        @test PT.feas_scale(pr, lnP, -dd) ≈ minimum(lnP[pr.kc+1:end, :, :]) - (tab.Y[1] + M)
         @test PT.feas_scale(pr, lnP, zero(b)) == Inf
-        # one moving cell against the upper edge: before the safety bound, in the strip between one and two probe
-        # widths, at the safety bound, at and beyond the evaluator bound; inward from outside either edge; non-finite
-        ε = PT.EPS_PROBE; Y1 = tab.Y[1]; Y2 = tab.Y[end]; kl = size(lnP, 1)
+        # one moving cell against the upper edge: before the safety bound, in the strip between it and the table edge,
+        # at the safety bound, at and beyond the table edge; inward from outside either edge; non-finite
+        Y1 = tab.Y[1]; Y2 = tab.Y[end]; kl = size(lnP, 1)
         onecell(d) = (q = zero(b); q[end, 1, 1] = d; q)
         fs(v, d) = (uu = copy(lnP); uu[kl, 1, 1] = v; PT.feas_scale(pr, uu, onecell(d)))
-        @test fs(Y2 - 1.0, 1.0) ≈ 1.0 - 2ε
-        @test fs(Y2 - 1.5ε, 1.0) ≈ 0.5ε
-        @test fs(Y2 - 1.5ε, 2.0) ≈ 0.25ε
-        @test fs(Y2 - 2ε, 1.0) ≈ ε
-        @test fs(Y2 - ε, 1.0) == 0 && fs(Y2 + 0.1, 1.0) == 0 && fs(Y1 + ε, -1.0) == 0 && fs(Y1 - 0.1, -1.0) == 0
-        @test fs(Y2 - 1.5ε, -1.0) ≈ (Y2 - 1.5ε) - (Y1 + 2ε)                 # moving away from the strip's edge
-        @test fs(Y2 + 0.1, -1.0) ≈ (Y2 + 0.1) - (Y1 + 2ε)                   # inward from above: the far edge only
-        @test fs(Y1 - 0.1, 1.0) ≈ (Y2 - 2ε) - (Y1 - 0.1)                    # inward from below
+        @test fs(Y2 - 1.0, 1.0) ≈ 1.0 - M
+        @test fs(Y2 - 0.5M, 1.0) ≈ 0.5M
+        @test fs(Y2 - 0.5M, 2.0) ≈ 0.25M
+        @test fs(Y2 - M, 1.0) ≈ M
+        @test fs(Y2, 1.0) == 0 && fs(Y2 + 0.1, 1.0) == 0 && fs(Y1, -1.0) == 0 && fs(Y1 - 0.1, -1.0) == 0
+        @test fs(Y2 - 0.5M, -1.0) ≈ (Y2 - 0.5M) - (Y1 + M)                 # moving away from the strip's edge
+        @test fs(Y2 + 0.1, -1.0) ≈ (Y2 + 0.1) - (Y1 + M)                   # inward from above: the far edge only
+        @test fs(Y1 - 0.1, 1.0) ≈ (Y2 - M) - (Y1 - 0.1)                    # inward from below
         @test fs(Y2 - 1.0, NaN) == 0 && fs(NaN, 1.0) == 0 && fs(Y2 - 1.0, Inf) == 0
         @test fs(NaN, 0.0) == Inf                                           # a cell that does not move is ignored
-        @test_throws ArgumentError PT.feas_scale(pr, lnP, dd; margin = ε / 2)
+        @test_throws ArgumentError PT.feas_scale(pr, lnP, dd; margin = 0.0)
         @test PT.eos_cells(pr, lnP).total == 0
-        uh = copy(lnP); uh[end, 1, 1] = tab.Y[end] + 0.1; uh[end, 2, 1] = tab.Y[end] - PT.EPS_PROBE / 2
+        uh = copy(lnP); uh[end, 1, 1] = tab.Y[end] + 0.1; uh[end, 2, 1] = tab.Y[end] - 1e-5   # outside; inside the edge
         e = PT.eos_cells(pr, uh)
-        @test e.hi == 1 && e.probe_hi == 1 && e.total == 2 && e.worst.level == size(lnP, 1) && e.worst.lnP == uh[end, 1, 1]
-        @test PT.evaluate!(pr, uh, cc)[2] == 2
+        @test e.hi == 1 && e.total == 1 && e.worst.level == size(lnP, 1) && e.worst.lnP == uh[end, 1, 1]
+        @test PT.evaluate!(pr, uh, cc)[2] == 1
         PT.evaluate!(pr, lnP, cc)
         q1 = PT.qualify_stop(pr, par, similar(b), similar(b), e0, Φq; tol = 1e-12, maxit = 1, gn_tol = dex)
         @test q1.its == 1 && q1.outcome == :undecided

@@ -52,8 +52,8 @@ levels, and the ranges of every option in the table. The \code{SlabFFT} plan is 
 \section{State, heights and residuals (\code{evaluate!})}
 Nodes $m=1\ldots n_1$ are levels $k=k_c\ldots n_\tau$. The unknown vector per column has $n_1$ slots: slot 1 $=c$, slots
 $2\ldots n_1=u$ at $k>k_c$ (one array $(n_1,N_y,n_x)$, so FFTs and halos treat it uniformly). At each node the EOS gives
-$\ln\rho$, $\partial\ln\rho/\partial\ln P$ and $\ln\chi$; $\partial\ln\chi/\partial\ln P$ by a central difference
-($\varepsilon=10^{-4}$, the table returns no opacity derivative). With $a=\tau/\chi$, $q=\rho/P$:
+$\ln\rho$, $\ln\chi$ and their derivatives $\partial\ln\rho/\partial\ln P$, $\partial\ln\chi/\partial\ln P$, those of the
+table's bicubic Hermite interpolant (\code{state\_d}). With $a=\tau/\chi$, $q=\rho/P$:
 \[
 z_{k+1}=z_k-\tfrac12\Delta\ln\tau_k\,(a_k+a_{k+1}),\qquad z_{k_c}=c .
 \]
