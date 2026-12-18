@@ -28,13 +28,14 @@ free_embedded!(ws)
 
 `:column_hse_z`, `:mhs_poisson_z`, `:column_hse_ltau`, `:mhs_poisson_ltau`, `:column_hse_logm`, `:mhs_poisson_logm`.
 The column options are a `ColumnZOptions` (height modes: `anchor`, `P_ref`, …) or a `ColumnTauOptions` (τ and mass
-modes); the solver options a `PoissonZOptions`, `PoissonTauOptions` or `PoissonMassOptions`, whose fields are the keys of
+modes; `ColumnMassOptions` is the same type); the solver options a `PoissonZOptions`, `PoissonTauOptions` or `PoissonMassOptions`, whose fields are the keys of
 [`[poisson]`](configuration.md#poisson).
 
 ## The slab of a rank
 
 Ranks own contiguous ranges of x columns, and every rank holds all y. The arrays passed to `solve_embedded!` and returned
-in `res` have the shape `(vertical, ny, nx_rank)`.
+in `res` have the shape `(vertical, ny, nx_rank)`. `slab_range(nx, nranks, rank)` gives the x columns of a rank (rank from 0), the same split
+`prepare_embedded` uses.
 
 ## The result
 
@@ -47,6 +48,7 @@ in `res` have the shape `(vertical, ny, nx_rank)`.
 | Keyword | Description |
 |---|---|
 | `start = :previous` | `mhs-poisson-ltau`, `-logm`: start from the last solution of this workspace, corrected for the change of the column HSE (a warm start for inversion loops). Default `:column_hse`. |
+| `record = true` | Keep what the adjoint and tangent need (see [Derivatives](#derivatives)); the next solve ends the record. |
 | `lnne` | Column modes on the height and τ grids: take the electron density as given; P and ρ follow from (T, nₑ) through the EOS with no hydrostatic integration. |
 
 ## A field in the observer's frame
