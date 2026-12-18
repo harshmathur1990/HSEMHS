@@ -440,23 +440,21 @@ function lorentz_tau!(pr::TP)
 end
 
 """State, residuals and Jacobian coefficients at (u, c); u holds ln P of all levels (k ≤ kc fixed). Returns (Φ, bad):
-bad = the global number of cells whose state or opacity-derivative probes (ln P ± EPS_PROBE) are outside the table
-(Φ = Inf then); `eos_cells` separates the two."""
+bad = the global number of cells whose state is outside the table (Φ = Inf then); `eos_cells` lists them. ∂ln ρ/∂ln P
+and ∂ln χ/∂ln P are those of the table interpolant (`state_d`)."""
 function evaluate!(pr::TP, u, c)
     nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
-    bad = Threads.Atomic{Int}(0); ε = EPS_PROBE; g = pr.g
+    bad = Threads.Atomic{Int}(0); g = pr.g
     ρu = buf(pr, :ev_ru, n1, ny, nx)
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1
                 k = node(pr, m); lT = pr.lT[k, j, i]; lp = u[k, j, i]
-                r, dr, _ = H.lnrho_dY(pr.tab, lT, lp)
-                r0, _, c0, _ = H.state(pr.tab, lT, lp)
-                rp, _, cp, _ = H.state(pr.tab, lT, lp + ε); rm, _, cm, _ = H.state(pr.tab, lT, lp - ε)   # ε = EPS_PROBE
-                pr.mass && (c0 = r0; cp = rp; cm = rm)     # the axis counts mass: ρ in the place of χ
-                isfinite(r + c0 + cp + cm) || (Threads.atomic_add!(bad, 1); r = 0.0; dr = 1.0; c0 = cp = cm = 0.0)
+                r, _, c0, _, dr, _, _, _, dc, _ = H.state_d(pr.tab, lT, lp)
+                pr.mass && (c0 = r; dc = dr)               # the axis counts mass: ρ in the place of χ
+                isfinite(r + c0 + dr + dc) || (Threads.atomic_add!(bad, 1); r = 0.0; dr = 1.0; c0 = dc = 0.0)
                 pr.q[m, j, i] = exp(r - lp); ρu[m, j, i] = dr
-                a = pr.mu * exp(pr.lτ[k] - c0); pr.a[m, j, i] = a; pr.aχ[m, j, i] = a * (cp - cm) / (2ε)
+                a = pr.mu * exp(pr.lτ[k] - c0); pr.a[m, j, i] = a; pr.aχ[m, j, i] = a * dc
             end
             pr.z[kc, j, i] = c[j, i]
             for k in 1:kc-1
@@ -1113,29 +1111,28 @@ function tp_weights!(pr::TP, g, dx; scales = nothing)
     return Hb, dzf, (2 * sum(pr.wc) + sum(pr.wf)) * ny * par.NX
 end
 
-# EOS domain of `evaluate!`: ln P within the table, and ln P ± EPS_PROBE too (the opacity derivative probes)
-const EPS_PROBE = 1e-4
+# EOS domain of `evaluate!`: ln P within the table. FEAS_MARGIN: the safety interval of `feas_scale` inside its edges
+const FEAS_MARGIN = 2e-4
 
 """
-Largest α ≤ ∞ that keeps every solved ln P of u + α δ inside its bound in the direction it moves (global). Three ln P
-domains of the EOS table [Y₁, Y_end]: the physical table; the evaluator's, [Y₁ + EPS_PROBE, Y_end − EPS_PROBE] (the
-opacity-derivative probes of `evaluate!` must stay in the table, an artificial margin); and the safety interval, `margin`
-(≥ EPS_PROBE) inside the table edges. Per moving cell (δ ≠ 0), against the edge it moves toward:
+Largest α ≤ ∞ that keeps every solved ln P of u + α δ inside its bound in the direction it moves (global). Two ln P
+domains of the EOS table [Y₁, Y_end]: the table, which is the domain of `evaluate!`; and the safety interval, `margin`
+(> 0) inside the table edges. Per moving cell (δ ≠ 0), against the edge it moves toward:
 - before the safety bound: the fraction to that bound (this includes a cell outside the opposite edge moving inward,
   which the near edge does not limit: entry is left to `evaluate!` and the line search);
-- in the strip between the safety and the evaluator bounds: the fraction to the evaluator bound;
-- at or beyond the evaluator bound: 0 (an outward step has no feasible fraction).
+- in the strip between the safety bound and the table edge: the fraction to the edge;
+- at or beyond the table edge: 0 (an outward step has no feasible fraction).
 A non-finite ln P or δ in a moving cell gives 0. Cells that do not move are ignored; Inf when nothing limits. The
 caller takes 0.99 of it, so a step never lands on a bound.
 """
-function feas_scale(pr::TP, u, δ; margin = 2 * EPS_PROBE)
-    margin >= EPS_PROBE || throw(ArgumentError("margin must be ≥ EPS_PROBE"))
+function feas_scale(pr::TP, u, δ; margin = FEAS_MARGIN)
+    margin > 0 || throw(ArgumentError("margin must be > 0"))
     Y1 = pr.tab.Y[1]; Y2 = pr.tab.Y[end]; a = Inf
     @inbounds for i in 1:pr.nx, j in 1:pr.ny, m in 2:pr.n1
         d = δ[m, j, i]; v = u[node(pr, m), j, i]
         d == 0 && continue
         (isfinite(d) && isfinite(v)) || (a = 0.0; continue)
-        s, e = d > 0 ? (Y2 - margin, Y2 - EPS_PROBE) : (Y1 + margin, Y1 + EPS_PROBE)   # safety, evaluator bound
+        s, e = d > 0 ? (Y2 - margin, Y2) : (Y1 + margin, Y1)   # safety bound, table edge
         dist = (d > 0 ? v < s : v > s) ? s - v : (d > 0 ? v < e : v > e) ? e - v : 0.0
         a = min(a, dist / d)
     end
@@ -1143,22 +1140,21 @@ function feas_scale(pr::TP, u, δ; margin = 2 * EPS_PROBE)
 end
 
 """
-Cells of (u, c) that `evaluate!` rejects (global counts): ln P below / above the table (`lo`, `hi`), in it but with a
-derivative probe outside (`probe_lo`, `probe_hi`), other non-finite states (`other`, e.g. T outside); and the cell
-furthest outside (largest distance in ln P from the nearer edge of the probe-valid range): global x, y, level, log τ,
-T, ln P, distance, `du` = its δ (when given); `logtau` is ln of the axis value (τ or m). For diagnostics after a failed trial; collective.
+Cells of (u, c) that `evaluate!` rejects (global counts): ln P below / above the table (`lo`, `hi`), other non-finite
+states (`other`, e.g. T outside); and the cell furthest outside (largest distance in ln P from the nearer table edge):
+global x, y, level, log τ, T, ln P, distance, `du` = its δ (when given); `logtau` is ln of the axis value (τ or m). For
+diagnostics after a failed trial; collective.
 """
 function eos_cells(pr::TP, u; δ = nothing)
     tab = pr.tab; Y1 = tab.Y[1]; Y2 = tab.Y[end]; gi = owned_x(pr.par)
-    n = zeros(Int, 5); worst = fill(-Inf, 9)
+    n = zeros(Int, 3); worst = fill(-Inf, 9)
     @inbounds for i in 1:pr.nx, j in 1:pr.ny, m in 1:pr.n1
         k = node(pr, m); lT = pr.lT[k, j, i]; lp = u[k, j, i]
         r, _, c0, _ = H.state(tab, lT, lp)
-        _, _, cp, _ = H.state(tab, lT, lp + EPS_PROBE); _, _, cm, _ = H.state(tab, lT, lp - EPS_PROBE)
-        isfinite(r + c0 + cp + cm) && continue
-        cls = lp < Y1 ? 1 : lp > Y2 ? 2 : !isfinite(r + c0) ? 5 : !isfinite(cm) ? 3 : !isfinite(cp) ? 4 : 5
+        isfinite(r + c0) && continue
+        cls = lp < Y1 ? 1 : lp > Y2 ? 2 : 3
         n[cls] += 1
-        dist = max(Y1 + EPS_PROBE - lp, lp - (Y2 - EPS_PROBE))
+        dist = max(Y1 - lp, lp - Y2)
         dist > worst[7] && (worst .= (gi[i], j, k, pr.lτ[k], exp(lT), lp, dist, δ === nothing ? NaN : δ[m, j, i], 0.0))
     end
     n = [gcount(pr.par, x) for x in n]
@@ -1167,14 +1163,14 @@ function eos_cells(pr::TP, u; δ = nothing)
     owner = round(Int, gmin(pr.par, mine))                # nranks: no rejected cell anywhere (w = 0 below)
     w = gsum(pr.par, pr.par.rank == owner ? worst : zeros(9))
     owner == pr.par.nranks && (w .= NaN; w[1:3] .= -1)
-    return (lo = n[1], hi = n[2], probe_lo = n[3], probe_hi = n[4], other = n[5], total = sum(n),
+    return (lo = n[1], hi = n[2], other = n[3], total = sum(n),
             worst = (x = round(Int, w[1]), y = round(Int, w[2]), level = round(Int, w[3]), logtau = w[4], T = w[5], lnP = w[6], dist = w[7], du = w[8]),
             Y = (Y1, Y2))
 end
 
 eos_str(e) = e.total == 0 ? "none" :
-    @sprintf("%d (ln P below %d, above %d; probe only %d/%d; other %d; worst x %d y %d level %d ln axis %.2f T %.0f ln P %.3f, %.2g beyond the edge [%.3f, %.3f], δu %.3g)",
-             e.total, e.lo, e.hi, e.probe_lo, e.probe_hi, e.other, e.worst.x, e.worst.y, e.worst.level, e.worst.logtau,
+    @sprintf("%d (ln P below %d, above %d; other %d; worst x %d y %d level %d ln axis %.2f T %.0f ln P %.3f, %.2g beyond the edge [%.3f, %.3f], δu %.3g)",
+             e.total, e.lo, e.hi, e.other, e.worst.x, e.worst.y, e.worst.level, e.worst.logtau,
              e.worst.T, e.worst.lnP, e.worst.dist, e.Y..., e.worst.du)
 
 """
@@ -1305,7 +1301,7 @@ once with :converged (info.roundoff = :start); a step that finds no decrease fro
 `weights` = (wc, wf, ereg) replaces the weights and regularisation computed from the start state (the objective of
 another solve of the same cube, so that different starts minimise the same Φ; checked by `check_weights`);
 `info.weights` returns those used, with the cut level and grid. `feas` (default true): each trial starts at no more
-than 0.99 of the fraction of δ that keeps every solved ln P inside the table less 2 EPS_PROBE (`feas_scale`; the steps
+than 0.99 of the fraction of δ that keeps every solved ln P inside the table less FEAS_MARGIN (`feas_scale`; the steps
 it limited are counted in `info.work.feas_limited`); failed trials log their out-of-table cells (`eos_cells`).
 Diagnostics (not for production): `lnp_bound` > 0 projects every trial onto |ln P − ln P_start| ≤ lnp_bound on the solved
 levels (the line search still needs a decrease of Φ); `cut_dlnp` adds a constant to ln P of the start on the cut level
