@@ -442,6 +442,51 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         H.free_embedded!(ws)
     end
 
+    # A solve that never took a step returns its start. Only a start it found converged is a solution; one left by
+    # a failed first step (no descent, the EOS domain) or a step limit is not, and neither derivative may pass it for one.
+    @testset "zero steps: only a converged start is stationary ($(case.name))" for case in
+            filter(c -> c.name in ("mhs-poisson-z", "mhs-poisson-ltau", "mhs-poisson-logm"), adjoint_cases())
+        inp = adjoint_inputs(case.grid)
+        ws = adjoint_workspace(comm, merge(case, (poisson = merge(case.poisson, (polish = 0,)),)), inp, tab)
+        # a CG tolerance above 1 (refused as an input, so set here) accepts the zero step: the first line search finds no decrease
+        loose(o) = typeof(o)(; (f => getfield(o, f) for f in fieldnames(typeof(o)))..., cg_tol = 2.0)
+        ws.poisson = loose(ws.poisson)
+        H.solve_embedded!(ws, off_breaks(inp.lnT, tab), inp.Bx, inp.By, inp.Bz; record = true)
+        st = ws.tape.res.status; @test st.valid && st.steps == 0 && st.reason === :no_descent
+        bar = H.EquilibriumCotangent(ws); bar.Pgas .= 1e-3; dT = fill(0.01, size(ws.tape.lnT))
+        for reason in (:no_descent, :domain_limited, :max_steps)
+            st.reason = reason; delete!(ws.cache, :record_stationarity)
+            a = H.recorded_stationarity(ws)
+            @test !H.converged_at_start(st) && a.flag !== :converged_at_start && !(a.accepted && a.decrement <= 1e-6)
+            @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar)
+            @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+            @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
+        end
+        H.free_embedded!(ws)
+    end
+
+    # Converged without a step in two ways, against central differences of the solve. An equilibrium to round-off (one
+    # column everywhere, no field, the mass axis: no horizontal force) has the implicit derivative: a perturbed input
+    # makes the solver step. A start accepted within rms_atol is returned for the perturbed inputs too.
+    @testset "converged at the start: $kind" for kind in ("round-off", "rms_atol")
+        accept = kind == "rms_atol"         # (on the mass axis the start's pressure does not depend on T)
+        case = only(filter(c -> c.name == (accept ? "mhs-poisson-ltau" : "mhs-poisson-logm"), adjoint_cases()))
+        inp = adjoint_inputs(case.grid); nk, NY, NX = size(inp.lnT); poisson = accept ? merge(case.poisson, (rms_atol = 1e6,)) : case.poisson
+        ws = adjoint_workspace(comm, merge(case, (poisson = poisson,)), inp, tab)
+        lnT = off_breaks(inp.lnT, tab); accept || (lnT = repeat(lnT[:, 1:1, 1:1], 1, NY, NX)); B0 = zeros(size(lnT))
+        dT = 0.05 .* smooth_field(MersenneTwister(3), nk, NY, NX); h = 1e-3
+        solve(T) = (r = H.snapshot(H.solve_embedded!(ws, T, B0, B0, B0; record = true)); (copy(r.lnP), ws.tape.res.status.steps))
+        (p, np), (m, _) = solve(lnT .+ h .* dT), solve(lnT .- h .* dT); fd = (p .- m) ./ 2h
+        solve(lnT); st = ws.tape.res.status
+        @test H.converged_at_start(st) && H.start_accepted(st, ws.poisson) == accept && (np == 0) == accept
+        @test H.recorded_stationarity(ws).flag === :converged_at_start
+        tan = H.tangent_embedded!(ws, dT); @test norm(tan.lnP .- fd) <= 1e-3 * norm(fd)
+        bar = H.EquilibriumCotangent(ws); bar.lnP .= randn(MersenneTwister(4), size(fd)); adj = H.adjoint_embedded!(ws, bar)
+        @test adj.status == :stationary
+        @test sum(adj.lnT .* dT) ≈ sum(bar.lnP .* tan.lnP) rtol = 1e-5
+        H.free_embedded!(ws)
+    end
+
     # The calls an inversion repeats allocate nothing that grows with the slab once warmed up: the workspace keeps its
     # buffers and record, the per-chunk scratch is pooled, and `out` takes the caller's arrays. Bytes per call on the
     # 11 × 12 and 24 × 18 fixtures, references fixed (as an inversion runs): what is left is per call and per thread

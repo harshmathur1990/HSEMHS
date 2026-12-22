@@ -254,7 +254,7 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
     X̄ .+= Xh; ū .+= ub
     ū0 = zeros(size(lT)); z̄0 = zeros(size(lT))
     xb = PoissonTau.to_slots(pr, cb, ū)
-    if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0          # start accepted: the solution is the start
+    if start_accepted(st, ws.poisson)                  # the solution is the start
         ū0 .= ū; z̄0[kc, :, :] .+= cb
         @views ū0[kc+1:nk, :, :] .= ū[kc+1:nk, :, :]
     else
@@ -329,8 +329,8 @@ end
 
 """
 :stationary when the returned state is stationary (its undamped Newton decrement, 0 to `tol`; NaN is none) and the adjoint's linear
-solve ended normally (converged, or at its iteration limit with a relative residual ≤ 1e-6); else :not_stationary. A start
-accepted unchanged has no solve and no decrement: :stationary.
+solve ended normally (converged, or at its iteration limit with a relative residual ≤ 1e-6); else :not_stationary. An
+accepted start (`start_accepted`) has no solve and no decrement: :stationary.
 """
 function stationarity(info, tol)
     haskey(info, "newton_decrement") || return :stationary
@@ -389,16 +389,29 @@ end
 restore_newton!(r) = r.c === nothing ? PoissonZ.eos!(r.pr, r.pr.q, r.pr.qd, r.pr.ex, r.u) : PoissonTau.evaluate!(r.pr, r.u, r.c)
 
 """
+The Poisson solve ended converged without a step or a polish step: its start (the column HSE) is the solution. A first step
+that failed (no descent, the EOS domain) also leaves `steps` at 0, but its state solves nothing: it is assessed as any
+other returned state.
+"""
+converged_at_start(st) = st.reason === :converged && st.steps == 0 && get(st.stats, "polish_steps", 0) == 0
+"""
+The start was accepted within `rms_atol`: the solver returns it for neighbouring inputs too, so the solution's derivative
+is the start's. A start that is an equilibrium to round-off (or exactly) is not such a case: a neighbouring input makes
+the solver step, and the derivative is the implicit function's at the start.
+"""
+start_accepted(st, o) = converged_at_start(st) && o.rms_atol > 0 && st.rms0 <= o.rms_atol
+
+"""
 The stationarity assessment of the recorded Poisson solve's returned state (collective; once per record, shared by the
 adjoint and the tangent): `PoissonZ.newton_decrement`'s undamped Newton decrement with the outcome of the solve it comes
-from, kept together. The decrement is NaN when that solve ended abnormally, which `stationarity` does not accept. A start
-accepted unchanged had no solve to assess (flag :start_accepted, stationary).
+from, kept together. The decrement is NaN when that solve ended abnormally, which `stationarity` does not accept. A
+solve converged at its start needs no assessment (`converged_at_start`: stationary, a flag of that name).
 """
 function recorded_stationarity(ws::EmbeddedWorkspace)
     a = get(ws.cache, :record_stationarity, nothing); a === nothing || return a
     st = ws.tape.res.status
-    a = if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0
-        (decrement = 0.0, accepted = true, flag = :start_accepted, its = 0, rel = 0.0, phi = NaN)
+    a = if converged_at_start(st)
+        (decrement = 0.0, accepted = true, flag = :converged_at_start, its = 0, rel = 0.0, phi = NaN)
     else
         r = recorded_newton(ws); restore_newton!(r); pr = r.pr
         if r.c === nothing
@@ -442,7 +455,7 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
     ū0 = zeros(size(lT))                                              # cotangent of the column-HSE start ln P
     kc = st.stats["cut_level"]; R = kc:nk
     PoissonZ.continuation_vjp!(X̄, ū, lT, res.lnP, z, ws.eos, ws.g, kc)   # above z_cut: integrated from u at kc
-    if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0         # start accepted as it is below the cut (unpolished)
+    if start_accepted(st, ws.poisson)                 # the start as it is below the cut (unpolished)
         ū0[R, :, :] .+= ū[R, :, :]
     else
         fixed = get(st.stats, "layer_scales_fixed", false)

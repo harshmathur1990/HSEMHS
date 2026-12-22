@@ -300,7 +300,7 @@ function _poisson_tau_tangent!(out,ws,t,Xd,Bd,on;cg_tol=1e-8,cg_maxit=1000)
     gmaxabs(a)=P.gmax(par,maximum(abs,a;init=0.0))
     bscale=max(gmaxabs(t.Bx),gmaxabs(t.By),gmaxabs(t.Bz),1e-6)
     pscale=max(gmaxabs(Xd),gmaxabs(ud0),gmaxabs(zd0)/1e5,_gmaxabs_B(par,Bd)/bscale)
-    if (st.steps==0 && get(st.stats,"polish_steps",0)==0) || pscale==0     # the start accepted: the solution is the start
+    if start_accepted(st,ws.poisson) || pscale==0     # the start accepted: the solution is the start
         ud.=ud0; zpd.=zd0
     else
         scales=get(st.stats,"layer_scales_fixed",false) ? nothing : _tau_scales_tangent(ws,Xd,ud0)
@@ -446,7 +446,7 @@ function _height_tangent!(out,ws,t,Xd,Bd,on=:error;cg_tol=1e-10,cg_maxit=1000)
         ud.=ud0
     else
         kc=st.stats["cut_level"]; R=kc:nk; n=length(R)
-        if st.steps==0 && get(st.stats,"polish_steps",0)==0
+        if start_accepted(st,ws.poisson)
             ud[R,:,:].=ud0[R,:,:]
         else
             o=ws.poisson; fixed=get(st.stats,"layer_scales_fixed",false)
