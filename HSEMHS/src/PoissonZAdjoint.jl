@@ -121,12 +121,35 @@ function continuation_vjp!(Xb, ub, lT, u, z, tab, g, kc)
 end
 
 """
+    newton_decrement(op, par, pr, G, Φ; tol = 1e-3, maxit = 1000) -> (decrement, accepted, flag, its, rel, phi)
+
+The relative decrease ½ GᵀΔ/Φ that one undamped Newton step, H Δ = −G in the subspace of `op`, predicts at the state of
+the gradient G and the objective Φ: the stationarity measure of the adjoint and the tangent (collective; it moves pr's
+state). The solve is loose, since only the size of Δ matters, but it must have ended normally for that size to mean
+anything: a solve stopped by an indefinite Hessian returns a Δ that is too small or zero, and with it a decrement that
+looks stationary. `accepted` says so: the tolerance reached, or the iteration limit with a relative residual ≤ 1e-2, and a
+finite, nonnegative decrement; otherwise the decrement is NaN. A zero gradient (:zero_rhs) and a zero objective
+(:zero_objective, the minimum of Φ ≥ 0) are stationary, with decrement 0.
+"""
+function newton_decrement(op, par, pr, G, Φ; tol = 1e-3, maxit = 1000)
+    result(d, ok, f, its, rel) = (decrement = ok ? d : NaN, accepted = ok, flag = f, its = its, rel = rel, phi = Φ)
+    isfinite(Φ) && Φ >= 0 || return result(NaN, false, :invalid_objective, 0, NaN)
+    Φ == 0 && return result(0.0, true, :zero_objective, 0, 0.0)
+    δ = zeros(size(G)); flag = Ref(:none)
+    its, rel = pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = tol, maxit = maxit, flag = flag)
+    d = -gdot(par, G, δ) / (2Φ) + 0.0                                # no negative zero for a zero gradient
+    ended = flag[] in (:converged, :start_within_tol, :zero_rhs) || (flag[] === :maxit && rel <= 1e-2)
+    return result(d, ended && isfinite(d) && d >= 0, flag[], its, rel)
+end
+
+"""
 Implicit-function adjoint of the solved region (HSEMHS-Scripts/design/adjoint/03): for the cotangent ūR of u on the solved levels at the
 returned state u, returns (X̄R, L̄x, L̄y, L̄z, ū0) — the cotangents of ln T and L on the solved levels and of the start ln P
 (through the weights' median columns and the anchor constraint) — and the CG outcome. `gauss_newton = true` replaces
 the Hessian by its Gauss–Newton part.
 """
-function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false, fixed_scales = false)
+function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false, fixed_scales = false,
+                        decrement = nothing)
     par = pr.par; n, ny, nx = pr.n, pr.ny, pr.nx
     op = newton_ops(pr, u; gauss_newton = gauss_newton)
     c = op.c; cc = op.cc
@@ -136,12 +159,15 @@ function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, ga
     flag = Ref(:none)
     its, rel = pcg!(op.Hop!, op.Mop!, par, pr, λ, b; tol = cg_tol, maxit = cg_maxit, flag = flag)
     κ = gsum(par, sum(c .* (ub .- op.hv!(similar(u), λ)))) / cc        # the anchor multiplier: H λ + κ c = ū
-    # stationarity of u: the relative decrease ½ GᵀΔ/Φ one undamped Newton step (anchor mean fixed) predicts
-    G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
-    gradphi!(G, pr, u, Rx, Ry, Rz); Φ = phi(pr, Rx, Ry, Rz)
-    δ = zeros(n, ny, nx)
-    pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = 1e-3, maxit = 200)          # its size only
-    dec = -gdot(par, G, δ) / (2Φ)
+    # stationarity of u: the relative decrease one undamped Newton step (anchor mean fixed) predicts, NaN when that step
+    # could not be computed (`decrement`: given, the record's, HSEMHS.recorded_stationarity)
+    dec = if decrement === nothing
+        G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
+        gradphi!(G, pr, u, Rx, Ry, Rz); Φ = phi(pr, Rx, Ry, Rz)
+        newton_decrement(op, par, pr, G, Φ).decrement
+    else
+        Float64(decrement)
+    end
     # mixed term −(∂G/∂a)ᵀ λ = −d/dε ∇ₐΦ(u + ελ), and the weights' share −d/dε (Sc, Sf)(u + ελ)
     vm = gmax(par, maximum(abs, λ)); ε = 1e-7 * max(scale, 1.0) / max(vm, 1e-300)
     p = gradphi_a(pr, u .+ ε .* λ); m = gradphi_a(pr, u .- ε .* λ)

@@ -286,6 +286,63 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         H.free_embedded!(ws)
     end
 
+    # The Poisson modes and the column HSE on the height grid: the tangent is the transpose of the adjoint (the dot
+    # product with every output's cotangent).
+    @testset "JVP: $(case.name)" for case in filter(c -> c.mode in (:mhs_poisson_ltau, :mhs_poisson_logm, :mhs_poisson_z, :column_hse_z) &&
+            (isempty(get(ENV, "JVP_CASES", "")) || occursin(ENV["JVP_CASES"], c.name)), adjoint_cases())
+        inp = adjoint_inputs(case.grid); nk, NY, NX = size(inp.lnT)
+        ws = adjoint_workspace(comm, case, inp, tab); ir = H.owned_columns(ws)
+        r = MersenneTwister(37)
+        dT = 0.05 .* smooth_field(r, nk, NY, NX)[:, :, ir]
+        Bs = max(maximum(abs, inp.Bx), maximum(abs, inp.By), maximum(abs, inp.Bz), 1e-3)
+        dB = ntuple(_ -> 0.05 * Bs .* smooth_field(r, nk, NY, NX)[:, :, ir], 3)
+        lnT = off_breaks(inp.lnT[:, :, ir], tab); B0 = (inp.Bx[:, :, ir], inp.By[:, :, ir], inp.Bz[:, :, ir])
+        res = H.snapshot(H.solve_embedded!(ws, lnT, B0...; record = true))
+        tan = H.tangent_embedded!(ws, dT; Bx = dB[1], By = dB[2], Bz = dB[3])
+        outs = (:Pgas, :lnP, :rho, :ne, :chi500, :tau500, :logtau500, :z)
+        bar = H.EquilibriumCotangent(ws); lhs = 0.0
+        for nm in outs
+            v = getfield(res, nm)
+            b = randn(r, nk, NY, NX)[:, :, ir] ./ (nm == :z ? fill(1e5, size(v)) : nm == :logtau500 ? ones(size(v)) :
+                                                   ifelse.(v .== 0, 1.0, abs.(v)))
+            getfield(bar, nm) .= ifelse.(isfinite.(v), b, 0.0); lhs += sum(ifelse.(isfinite.(v), b .* getfield(tan, nm), 0.0))
+        end
+        lhs = gsum_ws(ws, lhs)
+        adj = H.adjoint_embedded!(ws, bar)
+        rhs = gsum_ws(ws, sum(adj.lnT .* dT) + sum(adj.Bx .* dB[1]) + sum(adj.By .* dB[2]) + sum(adj.Bz .* dB[3]))
+        @info "Poisson JVP dot product" case = case.name lhs rhs rel = abs(lhs - rhs) / max(abs(lhs), abs(rhs))
+        @test abs(lhs - rhs) <= 1e-5 * max(abs(lhs), abs(rhs))
+        H.free_embedded!(ws)
+    end
+
+    # τ₅₀₀'s tangent at a frozen top closure is the transpose of its adjoint, for every closure (a column whose exponential
+    # tail holds, one where it falls back to the half cell, and top = :zero)
+    @testset "τ tangent: the transpose of its adjoint ($top, $(kind))" for top in (:exp_tail, :half_cell, :zero),
+            kind in (:tail, :flat)
+        z = collect(range(2.0e6, -2.0e5; length = 30)); r = MersenneTwister(5)
+        chi = kind === :tail ? 1e-9 .* exp.(-z ./ 1.5e5) : fill(1e-6, 30)     # flat: no exponential tail (χ₂ = χ₁)
+        τ = zeros(30); m = H.tau_column!(τ, chi, z; top = top, mu = 0.7)
+        cd = chi .* randn(r, 30); tb = randn(r, 30)
+        jv = H.tau_column_jvp!(zeros(30), chi, cd, z, m; mu = 0.7)
+        vj = H.tau_column_vjp!(zeros(30), tb, chi, z, m; mu = 0.7)
+        @test dot(tb, jv) ≈ dot(vj, cd) rtol = 1e-12
+    end
+
+    @testset "Newton decrement: only from a solve that ended normally" begin
+        par = H.slab_par(comm, 3, 2, 4); G = reshape(collect(1.0:24.0), 4, 2, 3)
+        op(k) = (Hop! = (_, out, v) -> (out .= k .* v), Mop! = (_, out, r) -> copyto!(out, r), proj! = identity)
+        nd(k, G, Φ; kw...) = H.PoissonZ.newton_decrement(op(k), par, nothing, G, Φ; kw...)
+        a = nd(2.0, G, 3.0); @test a.accepted && a.flag === :converged && a.decrement ≈ sum(abs2, G) / 2 / 6
+        for k in (-1.0, 0.0, NaN)
+            b = nd(k, G, 3.0); @test !b.accepted && isnan(b.decrement) && b.flag === :breakdown_pAp
+        end
+        @test nd(2.0, zero(G), 3.0).decrement === 0.0 && nd(2.0, zero(G), 3.0).flag === :zero_rhs
+        @test nd(2.0, G, 0.0).accepted && nd(2.0, G, 0.0).flag === :zero_objective
+        for Φ in (NaN, Inf, -1.0); @test !nd(2.0, G, Φ).accepted; end
+        spread = (Hop! = (_, out, v) -> (out .= (10.0 .^ (G ./ 4)) .* v), Mop! = op(1.0).Mop!, proj! = identity)
+        b = H.PoissonZ.newton_decrement(spread, par, nothing, G, 3.0; maxit = 2); @test b.flag === :maxit && !b.accepted   # far from solved
+    end
+
     # The alignment reference. With the median of each solve, a change of the median column moves every other column
     # by its own amount (the shift is the reference change times that column's scale height). With the reference fixed,
     # the other columns move only by the uniform gauge shift. The derivatives with it fixed pass the dot-product check.
@@ -358,12 +415,75 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test adj.status == :not_stationary
         @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar; on_not_stationary = :maybe)
+        # the tangent assesses the same recorded state (`recorded_stationarity`, shared) and decides alike
+        dT = fill(0.01, size(ws.tape.lnT))
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+        @test_logs (:warn,) match_mode=:any H.tangent_embedded!(ws, dT; on_not_stationary = :warn)
+        @test H.tangent_embedded!(ws, dT; on_not_stationary = :ignore) isa H.EquilibriumCotangent
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT; on_not_stationary = :maybe)
+        a = H.recorded_stationarity(ws); @test a === H.recorded_stationarity(ws)      # assessed once per record
+        @test a.accepted && a.decrement > 1e-6 && a.flag === :converged
+        # an assessment whose own solve fails must not pass for a small decrement: with an indefinite Hessian the first
+        # CG step finds negative curvature and leaves Δ = 0, a decrement of 0. The tangent and the adjoint both refuse.
+        r = H.recorded_newton(ws)
+        negative!(p, out, v) = (r.op.Hop!(p, out, v); out .*= -1; out)
+        ws.cache[:record_newton] = merge(r, (op = merge(r.op, (Hop! = negative!,)),)); delete!(ws.cache, :record_stationarity)
+        a = H.recorded_stationarity(ws)
+        @test !a.accepted && isnan(a.decrement) && a.flag === :breakdown_pAp && a.its == 0
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+        @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar)
+        @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
         H.free_embedded!(ws)
         inp = adjoint_inputs(:ltau)
         case = only(filter(c -> c.name == "mhs-poisson-ltau", adjoint_cases()))
         ws = adjoint_workspace(comm, merge(case, (poisson = merge(case.poisson, (horiz_weight = 2.0,)),)), inp, tab)
         H.solve_embedded!(ws, off_breaks(inp.lnT, tab), inp.Bx, inp.By, inp.Bz; record = true)
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, H.EquilibriumCotangent(ws); on_not_stationary = :ignore)
+        H.free_embedded!(ws)
+    end
+
+    # A solve that never took a step returns its start. Only a start it found converged is a solution; one left by
+    # a failed first step (no descent, the EOS domain) or a step limit is not, and neither derivative may pass it for one.
+    @testset "zero steps: only a converged start is stationary ($(case.name))" for case in
+            filter(c -> c.name in ("mhs-poisson-z", "mhs-poisson-ltau", "mhs-poisson-logm"), adjoint_cases())
+        inp = adjoint_inputs(case.grid)
+        ws = adjoint_workspace(comm, merge(case, (poisson = merge(case.poisson, (polish = 0,)),)), inp, tab)
+        # a CG tolerance above 1 (refused as an input, so set here) accepts the zero step: the first line search finds no decrease
+        loose(o) = typeof(o)(; (f => getfield(o, f) for f in fieldnames(typeof(o)))..., cg_tol = 2.0)
+        ws.poisson = loose(ws.poisson)
+        H.solve_embedded!(ws, off_breaks(inp.lnT, tab), inp.Bx, inp.By, inp.Bz; record = true)
+        st = ws.tape.res.status; @test st.valid && st.steps == 0 && st.reason === :no_descent
+        bar = H.EquilibriumCotangent(ws); bar.Pgas .= 1e-3; dT = fill(0.01, size(ws.tape.lnT))
+        for reason in (:no_descent, :domain_limited, :max_steps)
+            st.reason = reason; delete!(ws.cache, :record_stationarity)
+            a = H.recorded_stationarity(ws)
+            @test !H.converged_at_start(st) && a.flag !== :converged_at_start && !(a.accepted && a.decrement <= 1e-6)
+            @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar)
+            @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+            @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
+        end
+        H.free_embedded!(ws)
+    end
+
+    # Converged without a step in two ways, against central differences of the solve. An equilibrium to round-off (one
+    # column everywhere, no field, the mass axis: no horizontal force) has the implicit derivative: a perturbed input
+    # makes the solver step. A start accepted within rms_atol is returned for the perturbed inputs too.
+    @testset "converged at the start: $kind" for kind in ("round-off", "rms_atol")
+        accept = kind == "rms_atol"         # (on the mass axis the start's pressure does not depend on T)
+        case = only(filter(c -> c.name == (accept ? "mhs-poisson-ltau" : "mhs-poisson-logm"), adjoint_cases()))
+        inp = adjoint_inputs(case.grid); nk, NY, NX = size(inp.lnT); poisson = accept ? merge(case.poisson, (rms_atol = 1e6,)) : case.poisson
+        ws = adjoint_workspace(comm, merge(case, (poisson = poisson,)), inp, tab)
+        lnT = off_breaks(inp.lnT, tab); accept || (lnT = repeat(lnT[:, 1:1, 1:1], 1, NY, NX)); B0 = zeros(size(lnT))
+        dT = 0.05 .* smooth_field(MersenneTwister(3), nk, NY, NX); h = 1e-3
+        solve(T) = (r = H.snapshot(H.solve_embedded!(ws, T, B0, B0, B0; record = true)); (copy(r.lnP), ws.tape.res.status.steps))
+        (p, np), (m, _) = solve(lnT .+ h .* dT), solve(lnT .- h .* dT); fd = (p .- m) ./ 2h
+        solve(lnT); st = ws.tape.res.status
+        @test H.converged_at_start(st) && H.start_accepted(st, ws.poisson) == accept && (np == 0) == accept
+        @test H.recorded_stationarity(ws).flag === :converged_at_start
+        tan = H.tangent_embedded!(ws, dT); @test norm(tan.lnP .- fd) <= 1e-3 * norm(fd)
+        bar = H.EquilibriumCotangent(ws); bar.lnP .= randn(MersenneTwister(4), size(fd)); adj = H.adjoint_embedded!(ws, bar)
+        @test adj.status == :stationary
+        @test sum(adj.lnT .* dT) ≈ sum(bar.lnP .* tan.lnP) rtol = 1e-5
         H.free_embedded!(ws)
     end
 

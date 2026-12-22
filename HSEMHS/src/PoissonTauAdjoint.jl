@@ -655,7 +655,7 @@ cotangents (X̄ (nt), ū₀ (nt: ln P at k ≤ kc, fixed, and the start state th
 details. (u_start, c_start) is the state the solve started from, where the weights were formed.
 """
 function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false,
-                            fixed_scales = false)
+                            fixed_scales = false, decrement = nothing)
     par = pr.par; nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
     op = tau_newton_ops(pr, u, c; gauss_newton = gauss_newton)
     # the null directions keep the start's value (the solve never moves them; the uniform one the gauge removes): their
@@ -667,10 +667,14 @@ function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, 
     nullb = gsum(par, sum(@view xb[1, :, :]))
     λ = zeros(n1, ny, nx); flag = Ref(:none)
     its, rel = pcg!(op.Hop!, op.Mop!, par, pr, λ, op.proj!(copy(xb)); tol = cg_tol, maxit = cg_maxit, flag = flag)
-    # stationarity: ½ GᵀΔ/Φ of one undamped Newton step
-    G = op.grad(u, c); Φ = evaluate!(pr, u, c)[1]
-    δ = zeros(size(G)); pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = 1e-3, maxit = 200)   # its size only
-    dec = -gdot(par, G, δ) / (2Φ)
+    # stationarity: the relative decrease one undamped Newton step predicts, NaN when that step could not be computed
+    # (`decrement`: given, the record's, HSEMHS.recorded_stationarity)
+    dec = if decrement === nothing
+        G = op.grad(u, c); Φ = evaluate!(pr, u, c)[1]
+        newton_decrement(op, par, pr, G, Φ).decrement
+    else
+        Float64(decrement)
+    end
     # mixed term −d/dε ∇ₐΦ along λ (a = ln T, B, ln P at the cut, the heights above it; the weights' layer sums)
     vm = max(gmax(par, maximum(abs, @view λ[2:end, :, :])) / op.su, gmax(par, maximum(abs, @view λ[1, :, :])) / op.sc)
     ε = HVP_STEP[] / max(vm, 1e-300)
