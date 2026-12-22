@@ -286,6 +286,35 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         H.free_embedded!(ws)
     end
 
+    # The Poisson modes and the column HSE on the height grid: the tangent is the transpose of the adjoint (the dot
+    # product with every output's cotangent).
+    @testset "JVP: $(case.name)" for case in filter(c -> c.mode in (:mhs_poisson_ltau, :mhs_poisson_logm, :mhs_poisson_z, :column_hse_z) &&
+            (isempty(get(ENV, "JVP_CASES", "")) || occursin(ENV["JVP_CASES"], c.name)), adjoint_cases())
+        inp = adjoint_inputs(case.grid); nk, NY, NX = size(inp.lnT)
+        ws = adjoint_workspace(comm, case, inp, tab); ir = H.owned_columns(ws)
+        r = MersenneTwister(37)
+        dT = 0.05 .* smooth_field(r, nk, NY, NX)[:, :, ir]
+        Bs = max(maximum(abs, inp.Bx), maximum(abs, inp.By), maximum(abs, inp.Bz), 1e-3)
+        dB = ntuple(_ -> 0.05 * Bs .* smooth_field(r, nk, NY, NX)[:, :, ir], 3)
+        lnT = off_breaks(inp.lnT[:, :, ir], tab); B0 = (inp.Bx[:, :, ir], inp.By[:, :, ir], inp.Bz[:, :, ir])
+        res = H.snapshot(H.solve_embedded!(ws, lnT, B0...; record = true))
+        tan = H.tangent_embedded!(ws, dT; Bx = dB[1], By = dB[2], Bz = dB[3])
+        outs = (:Pgas, :lnP, :rho, :ne, :chi500, :tau500, :logtau500, :z)
+        bar = H.EquilibriumCotangent(ws); lhs = 0.0
+        for nm in outs
+            v = getfield(res, nm)
+            b = randn(r, nk, NY, NX)[:, :, ir] ./ (nm == :z ? fill(1e5, size(v)) : nm == :logtau500 ? ones(size(v)) :
+                                                   ifelse.(v .== 0, 1.0, abs.(v)))
+            getfield(bar, nm) .= ifelse.(isfinite.(v), b, 0.0); lhs += sum(ifelse.(isfinite.(v), b .* getfield(tan, nm), 0.0))
+        end
+        lhs = gsum_ws(ws, lhs)
+        adj = H.adjoint_embedded!(ws, bar)
+        rhs = gsum_ws(ws, sum(adj.lnT .* dT) + sum(adj.Bx .* dB[1]) + sum(adj.By .* dB[2]) + sum(adj.Bz .* dB[3]))
+        @info "Poisson JVP dot product" case = case.name lhs rhs rel = abs(lhs - rhs) / max(abs(lhs), abs(rhs))
+        @test abs(lhs - rhs) <= 1e-5 * max(abs(lhs), abs(rhs))
+        H.free_embedded!(ws)
+    end
+
     # The alignment reference. With the median of each solve, a change of the median column moves every other column
     # by its own amount (the shift is the reference change times that column's scale height). With the reference fixed,
     # the other columns move only by the uniform gauge shift. The derivatives with it fixed pass the dot-product check.
