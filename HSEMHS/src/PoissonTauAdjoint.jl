@@ -667,11 +667,11 @@ function tau_stationary_vjp(pr::TP, u, c, xb, u_start, c_start; cg_tol = 1e-10, 
     nullb = gsum(par, sum(@view xb[1, :, :]))
     λ = zeros(n1, ny, nx); flag = Ref(:none)
     its, rel = pcg!(op.Hop!, op.Mop!, par, pr, λ, op.proj!(copy(xb)); tol = cg_tol, maxit = cg_maxit, flag = flag)
-    # stationarity: ½ GᵀΔ/Φ of one undamped Newton step (`decrement`: given, the record's, HSEMHS.recorded_decrement)
+    # stationarity: the relative decrease one undamped Newton step predicts, NaN when that step could not be computed
+    # (`decrement`: given, the record's, HSEMHS.recorded_stationarity)
     dec = if decrement === nothing
         G = op.grad(u, c); Φ = evaluate!(pr, u, c)[1]
-        δ = zeros(size(G)); pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = 1e-3, maxit = 200)   # its size only
-        -gdot(par, G, δ) / (2Φ)
+        newton_decrement(op, par, pr, G, Φ).decrement
     else
         Float64(decrement)
     end

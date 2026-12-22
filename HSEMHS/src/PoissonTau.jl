@@ -38,7 +38,7 @@ using ..Slab
 import ..Slab: xhalo
 import ..HSEMHS: ParCtx, rank0, MU0
 using ProgressMeter: Progress, next!, finish!
-import ..PoissonZ: tbcast!, pcg!
+import ..PoissonZ: tbcast!, pcg!, newton_decrement
 
 const LN10 = log(10.0)
 

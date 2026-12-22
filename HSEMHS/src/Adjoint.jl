@@ -145,7 +145,7 @@ function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_
     info["seconds"] = time() - t0
     if status === :not_stationary && on_not_stationary !== :ignore
         msg = "adjoint_embedded!($(ws.mode)): the recorded solve is not at the stationary point the adjoint differentiates " *
-              "(Newton decrement $(get(info, "newton_decrement", NaN)), adjoint CG $(get(info, "cg_flag", "-")) at " *
+              "($(get(info, "stationarity", "not assessed")), adjoint CG $(get(info, "cg_flag", "-")) at " *
               "$(get(info, "cg_rel", NaN))); its cotangents would be wrong. Solve with polish ≥ 3 in the Poisson options"
         on_not_stationary === :error ? invalid(msg) : @warn(msg)
     end
@@ -261,14 +261,15 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
         Xb, u0b, zrelb2, Bb, cg = PoissonTau.tau_stationary_vjp(pr, res.lnP, c, xb, rec.u_start, c0; cg_tol = cg_tol,
                                                                 cg_maxit = cg_maxit, gauss_newton = gauss_newton,
                                                                 fixed_scales = get(st.stats, "layer_scales_fixed", false),
-                                                                decrement = recorded_decrement(ws))
+                                                                decrement = recorded_stationarity(ws).decrement)
         X̄ .+= Xb; ū0 .+= u0b; zrelb .+= zrelb2
         for k in 1:3
             B̄[k] .+= Bb[k]
         end
         @views ū0[1:kc, :, :] .+= ū[1:kc, :, :]                        # ln P at and above the cut: the start's
         info["cg_iterations"] = cg.its; info["cg_rel"] = cg.rel; info["cg_flag"] = String(cg.flag)
-        info["newton_decrement"] = cg.newton_decrement; info["null_component"] = cg.null_component
+        info["newton_decrement"] = cg.newton_decrement
+        info["stationarity"] = _stationarity_text(recorded_stationarity(ws)); info["null_component"] = cg.null_component
         z̄0[kc, :, :] .+= cg.cnull                                     # the null modes of c are the start's
     end
     # zrel_k = z0_k − z0_kc above the cut (the start's heights)
@@ -327,14 +328,14 @@ function column_z_adjoint!(X̄, ws::EmbeddedWorkspace, bar)
 end
 
 """
-:stationary when the returned state is stationary (its undamped Newton decrement at most `tol`) and the adjoint's linear
+:stationary when the returned state is stationary (its undamped Newton decrement, 0 to `tol`; NaN is none) and the adjoint's linear
 solve ended normally (converged, or at its iteration limit with a relative residual ≤ 1e-6); else :not_stationary. A start
 accepted unchanged has no solve and no decrement: :stationary.
 """
 function stationarity(info, tol)
     haskey(info, "newton_decrement") || return :stationary
     dec = info["newton_decrement"]
-    return isfinite(dec) && dec <= tol && cg_accepted(Symbol(info["cg_flag"]), info["cg_rel"]) ? :stationary : :not_stationary
+    return isfinite(dec) && 0 <= dec <= tol && cg_accepted(Symbol(info["cg_flag"]), info["cg_rel"]) ? :stationary : :not_stationary
 end
 
 """A derivative's linear solve (`pcg!`) that ended normally: converged, or at its iteration limit with a relative
@@ -343,12 +344,12 @@ cg_accepted(flag::Symbol, rel) = flag in (:converged, :start_within_tol, :zero_r
 
 # ---- the recorded stationary problem, shared by the adjoint and the tangent -------------------------------------------
 # Built once per record (in `ws.cache`, dropped by `end_record!` at the next solve): the problem at the returned state with
-# its Newton operators (exact Hessian products, the preconditioner), and the undamped Newton decrement of that state.
+# its Newton operators (exact Hessian products, the preconditioner), and the stationarity assessment of that state.
 
 """Drops what the workspace keeps of the record (`solve_embedded!`: any solve ends the previous record)."""
 function end_record!(ws::EmbeddedWorkspace)
     ws.tape = nothing
-    delete!(ws.cache, :record_newton); delete!(ws.cache, :record_decrement); delete!(ws.cache, :record_scales)
+    delete!(ws.cache, :record_newton); delete!(ws.cache, :record_stationarity); delete!(ws.cache, :record_scales)
     return ws
 end
 
@@ -388,31 +389,34 @@ end
 restore_newton!(r) = r.c === nothing ? PoissonZ.eos!(r.pr, r.pr.q, r.pr.qd, r.pr.ex, r.u) : PoissonTau.evaluate!(r.pr, r.u, r.c)
 
 """
-The undamped Newton decrement ½ GᵀΔ/Φ of the recorded Poisson solve's returned state (collective; once per record, shared
-by the adjoint and the tangent): NaN for a start accepted unchanged (no solve; :stationary), else the decrement
-`stationarity` compares with its tolerance (Δ from a loose solve: its size only).
+The stationarity assessment of the recorded Poisson solve's returned state (collective; once per record, shared by the
+adjoint and the tangent): `PoissonZ.newton_decrement`'s undamped Newton decrement with the outcome of the solve it comes
+from, kept together. The decrement is NaN when that solve ended abnormally, which `stationarity` does not accept. A start
+accepted unchanged had no solve to assess (flag :start_accepted, stationary).
 """
-function recorded_decrement(ws::EmbeddedWorkspace)
-    d = get(ws.cache, :record_decrement, nothing); d === nothing || return d::Float64
+function recorded_stationarity(ws::EmbeddedWorkspace)
+    a = get(ws.cache, :record_stationarity, nothing); a === nothing || return a
     st = ws.tape.res.status
-    dec = if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0
-        NaN
+    a = if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0
+        (decrement = 0.0, accepted = true, flag = :start_accepted, its = 0, rel = 0.0, phi = NaN)
     else
-        r = recorded_newton(ws); restore_newton!(r); pr = r.pr; par = ws.par
+        r = recorded_newton(ws); restore_newton!(r); pr = r.pr
         if r.c === nothing
             u = r.u; G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)
             PoissonZ.gradphi!(G, pr, u, Rx, Ry, Rz); Φ = PoissonZ.phi(pr, Rx, Ry, Rz)
         else
             G = r.op.grad(r.u, r.c); Φ = PoissonTau.evaluate!(pr, r.u, r.c)[1]
         end
-        δ = zeros(size(G))
-        PoissonZ.pcg!(r.op.Hop!, r.op.Mop!, par, pr, δ, r.op.proj!(-G); tol = 1e-3, maxit = 200)
+        a = PoissonZ.newton_decrement(r.op, ws.par, pr, G, Φ)
         restore_newton!(r)
-        -PoissonTau.gdot(par, G, δ) / (2Φ)
+        a
     end
-    ws.cache[:record_decrement] = dec
-    return dec
+    ws.cache[:record_stationarity] = a
+    return a
 end
+"""What `recorded_stationarity` found, for a message."""
+_stationarity_text(a) = a.accepted ? "Newton decrement $(a.decrement)" :
+    "no Newton decrement: its solve ended with $(a.flag) at relative residual $(a.rel) after $(a.its) iterations"
 
 """
 Poisson modes: the column-HSE start, the implicit-function adjoint of the solved region and the fixed part (design/adjoint/03).
@@ -442,7 +446,7 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
         ū0[R, :, :] .+= ū[R, :, :]
     else
         fixed = get(st.stats, "layer_scales_fixed", false)
-        dec = recorded_decrement(ws)
+        dec = recorded_stationarity(ws).decrement
         pr, u0R = z_problem(ws)
         Xb, Lxb, Lyb, Lzb, u0b, cg = PoissonZ.stationary_vjp(pr, res.lnP[R, :, :], u0R, ū[R, :, :]; cg_tol = cg_tol,
                                                             cg_maxit = cg_maxit, gauss_newton = gauss_newton,
@@ -454,6 +458,7 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
         PoissonZ.lorentz_vjp!(B̄, par, L̄..., t.Bx, t.By, t.Bz, z, ws.dx, ws.dy)
         info["cg_iterations"] = cg.its; info["cg_rel"] = cg.rel; info["cg_flag"] = String(cg.flag)
         info["anchor_multiplier"] = cg.kappa; info["newton_decrement"] = cg.newton_decrement
+        info["stationarity"] = _stationarity_text(recorded_stationarity(ws))
     end
     oo = hse_opts(ws.column, ws.g)
     lnP0 = log.(res.Pgas_start)                                       # the column-HSE start (to rounding)

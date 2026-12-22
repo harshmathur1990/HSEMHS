@@ -92,7 +92,7 @@ The record, EOS cells, step branches, quantile ties and pressure boundary match 
 Bx, By, Bz: the B direction (none: zero; a rank without one while another has one takes zeros). `out`: an
 `EquilibriumCotangent` of an earlier call to overwrite, instead of a new one (the tangents are returned in its fields).
 The Poisson modes differentiate the stationary point, as the adjoint does: a recorded state that is not stationary (its
-undamped Newton decrement above `stationary_tol`, `recorded_decrement`) or an implicit-function solve that ends
+undamped Newton decrement above `stationary_tol` or not computable, `recorded_stationarity`) or an implicit-function solve that ends
 abnormally (`cg_accepted`) has no such tangent, and `on_not_stationary` decides as in `adjoint_embedded!`: `:error`
 (default) refuses, `:warn` returns it with a warning, `:ignore` silently."""
 function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=nothing,out=nothing,
@@ -119,13 +119,10 @@ function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=not
     Bd=PoissonTau.gmax(ws.par,all(isnothing,Bs) ? 0.0 : 1.0)==0 ? nothing :
         all(isnothing,Bs) ? (zeros(size(Xd)),zeros(size(Xd)),zeros(size(Xd))) : Bs
     if gn_mode(ws.mode) || ws.mode===:mhs_poisson_z
-        st=ws.tape.res.status
-        if !(st.steps==0 && get(st.stats,"polish_steps",0)==0)             # a solve (a start accepted is stationary)
-            dec=recorded_decrement(ws)
-            isfinite(dec) && dec<=stationary_tol || _not_stationary(on_not_stationary,"tangent_embedded!($(ws.mode)): "*
-                "the recorded solve is not at the stationary point the tangent differentiates (Newton decrement $dec > "*
-                "$stationary_tol); its tangent would be wrong. Solve with polish ≥ 3 in the Poisson options")
-        end
+        a=recorded_stationarity(ws)
+        a.accepted && a.decrement<=stationary_tol || _not_stationary(on_not_stationary,"tangent_embedded!($(ws.mode)): "*
+            "the recorded solve is not at the stationary point the tangent differentiates ($(_stationarity_text(a)); at most "*
+            "$stationary_tol is stationary); its tangent would be wrong. Solve with polish ≥ 3 in the Poisson options")
     end
     gn_mode(ws.mode) ? _poisson_tau_tangent!(o,ws,ws.tape,Xd,Bd,on_not_stationary) :
         height_mode(ws.mode) ? _height_tangent!(o,ws,ws.tape,Xd,Bd,on_not_stationary) : _tangent!(o,ws,ws.tape,Xd,Bd)

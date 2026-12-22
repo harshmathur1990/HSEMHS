@@ -328,6 +328,21 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test dot(tb, jv) ≈ dot(vj, cd) rtol = 1e-12
     end
 
+    @testset "Newton decrement: only from a solve that ended normally" begin
+        par = H.slab_par(comm, 3, 2, 4); G = reshape(collect(1.0:24.0), 4, 2, 3)
+        op(k) = (Hop! = (_, out, v) -> (out .= k .* v), Mop! = (_, out, r) -> copyto!(out, r), proj! = identity)
+        nd(k, G, Φ; kw...) = H.PoissonZ.newton_decrement(op(k), par, nothing, G, Φ; kw...)
+        a = nd(2.0, G, 3.0); @test a.accepted && a.flag === :converged && a.decrement ≈ sum(abs2, G) / 2 / 6
+        for k in (-1.0, 0.0, NaN)
+            b = nd(k, G, 3.0); @test !b.accepted && isnan(b.decrement) && b.flag === :breakdown_pAp
+        end
+        @test nd(2.0, zero(G), 3.0).decrement === 0.0 && nd(2.0, zero(G), 3.0).flag === :zero_rhs
+        @test nd(2.0, G, 0.0).accepted && nd(2.0, G, 0.0).flag === :zero_objective
+        for Φ in (NaN, Inf, -1.0); @test !nd(2.0, G, Φ).accepted; end
+        spread = (Hop! = (_, out, v) -> (out .= (10.0 .^ (G ./ 4)) .* v), Mop! = op(1.0).Mop!, proj! = identity)
+        b = H.PoissonZ.newton_decrement(spread, par, nothing, G, 3.0; maxit = 2); @test b.flag === :maxit && !b.accepted   # far from solved
+    end
+
     # The alignment reference. With the median of each solve, a change of the median column moves every other column
     # by its own amount (the shift is the reference change times that column's scale height). With the reference fixed,
     # the other columns move only by the uniform gauge shift. The derivatives with it fixed pass the dot-product check.
@@ -400,13 +415,24 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test adj.status == :not_stationary
         @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar; on_not_stationary = :maybe)
-        # the tangent assesses the same recorded state (`recorded_decrement`, shared) and decides alike
+        # the tangent assesses the same recorded state (`recorded_stationarity`, shared) and decides alike
         dT = fill(0.01, size(ws.tape.lnT))
         @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
         @test_logs (:warn,) match_mode=:any H.tangent_embedded!(ws, dT; on_not_stationary = :warn)
         @test H.tangent_embedded!(ws, dT; on_not_stationary = :ignore) isa H.EquilibriumCotangent
         @test_throws H.InvalidInput H.tangent_embedded!(ws, dT; on_not_stationary = :maybe)
-        @test H.recorded_decrement(ws) === H.recorded_decrement(ws) > 1e-6      # computed once per record
+        a = H.recorded_stationarity(ws); @test a === H.recorded_stationarity(ws)      # assessed once per record
+        @test a.accepted && a.decrement > 1e-6 && a.flag === :converged
+        # an assessment whose own solve fails must not pass for a small decrement: with an indefinite Hessian the first
+        # CG step finds negative curvature and leaves Δ = 0, a decrement of 0. The tangent and the adjoint both refuse.
+        r = H.recorded_newton(ws)
+        negative!(p, out, v) = (r.op.Hop!(p, out, v); out .*= -1; out)
+        ws.cache[:record_newton] = merge(r, (op = merge(r.op, (Hop! = negative!,)),)); delete!(ws.cache, :record_stationarity)
+        a = H.recorded_stationarity(ws)
+        @test !a.accepted && isnan(a.decrement) && a.flag === :breakdown_pAp && a.its == 0
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+        @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar)
+        @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
         H.free_embedded!(ws)
         inp = adjoint_inputs(:ltau)
         case = only(filter(c -> c.name == "mhs-poisson-ltau", adjoint_cases()))
