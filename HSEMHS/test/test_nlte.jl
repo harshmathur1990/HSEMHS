@@ -1,6 +1,6 @@
 # NLTE hydrogen ionization (eos.model = "nlte", src/eos/NLTE.jl).
 
-const NLTE_CORRECTION = joinpath(@__DIR__, "..", "data", "nlte", "nlte_hion_correction.h5")
+const NLTE_CORRECTION = H.WittBifrostEOS.default_nlte_correction()   # shipped with WittBifrostEOS
 @isdefined(PF_FILE) || (const PF_FILE = joinpath(@__DIR__, "..", "..", "wittman-eos", "pf_Kurucz.input"))
 @isdefined(ETABLE) || include("embedded_helpers.jl")
 

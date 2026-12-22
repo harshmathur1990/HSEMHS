@@ -23,7 +23,7 @@ Key & Default & Meaning \\ \midrule
 \code{poisson.anchor\_w} & 1 & weight of the mean-$\ln P$ anchor (bottom plane) \\
 \bottomrule
 \end{tabularx}
-\code{max\_steps = 0} in a config means the mode default (100). \code{[view]} changes only $\tau$ (README, Viewing angle).
+\code{max\_steps = 0} in a config means the mode default (100). \code{[view]} changes only $\tau$ (manual, The modes: Viewing angle).
 Embedding only (\code{PoissonZOptions}): \code{rms\_atol} (0) and \code{polish} (0, Sect.~\ref{sec:adjointapi}).
 
 \section{Flow}
@@ -123,7 +123,7 @@ MHS checkpoint layout (read by \code{force\_split.py}, \code{m5h\_isotau*.py}):
 \item \code{test\_embedded.jl}: stored standalone outputs (pre-refactor drivers, \code{b2401a3}) on two windows of the
 production input reproduced to $\le10^{-12}$; the rewired file driver reproduced them bitwise. Reason, GN decrement, zero-step
 acceptance of a balanced start and the out-of-envelope status are tested.
-\item Against the original script (\code{scripts/poisson/poisson\_step.jl} on the same column-HSE file, $96^2$ crop):
+\item Against the original script (\code{HSEMHS-Scripts: HSEMHS/scripts/poisson/poisson\_step.jl} on the same column-HSE file, $96^2$ crop):
 $|\Delta\ln P|\le5.8\times10^{-6}$.
 \item \code{test\_adjoint.jl}, \code{mpi/mpi\_adjoint.jl}: the adjoint with polish against finite differences of the solve
 ($6.4\times10^{-8}$ on 1 rank, $3.5\times10^{-8}$ on 3). Timing at $252^2\times177$ with polish 3: 281\,s solve on one rank of 64

@@ -199,7 +199,7 @@ function _gauge_tangent(zd,logtau,axis,z_al,j,i)
 end
 
 # ---- the Poisson modes on the τ and mass axes ------------------------------------------------------------------------
-# The transpose, step for step, of `poisson_tau_adjoint!` (design/adjoint/03): the column-HSE start (its own tangent, at
+# The transpose, step for step, of `poisson_tau_adjoint!` (HSEMHS-Scripts/design/adjoint/03): the column-HSE start (its own tangent, at
 # the column's ln P), the parameters of the stationary problem it fixes (ln T, B, ln P at the cut, the heights above it,
 # the weights formed at the start), the implicit-function tangent of the stationary point, H δx = −(∂G/∂a) δa, whose mixed
 # term is the central difference of the exact gradient G with the parameters moved (as the adjoint's mixed term) and the

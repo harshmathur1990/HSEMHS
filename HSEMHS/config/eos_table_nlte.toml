@@ -1,9 +1,9 @@
 # The NLTE EOS/opacity table (cache/eos_table_nlte.h5): the envelope, grid and settings of
 # config/eos_table_bifrost385_fullz.toml, with the hydrogen ionization of the Bifrost hion runs
-# (data/nlte/nlte_hion_correction.h5, scripts/nlte/make_nlte_correction.py; src/eos/NLTE.jl).
+# (the NLTE correction shipped with WittBifrostEOS, eos.nlte_correction's default; src/eos/NLTE.jl).
 [run]
 mode = "eos_table"
-output = "reports/gate1_table_nlte.h5"
+output = "out/gate1_table_nlte.h5"
 overwrite = true
 
 [input]
@@ -13,7 +13,6 @@ file = "../IO/input-mhs-hse-fullz.nc"        # not read in this mode
 model = "nlte"
 pf_file = "../wittman-eos/pf_Kurucz.input"
 nlte_table_file = "cache/eos_table_nlte.h5"
-nlte_correction = "data/nlte/nlte_hion_correction.h5"
 envelope_from = "reports/gate0_bifrost385_fullz.h5"
 logP_range = [-13.0, 15.0]
 prec = 1e-10

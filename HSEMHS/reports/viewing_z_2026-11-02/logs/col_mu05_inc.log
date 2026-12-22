@@ -1,9 +1,0 @@
-=== col_mu05_inc on hyades6.uio.no Monday 02 November 2026 03:05:04 PM CET
-[    2.9s] column_hse: grid 504×504×177, anchor bottom, P_ref = 103509 Pa (input attribute P_ref_Pa), g = 274.000, ranks 2 (2×1), threads 24
-[    8.9s] column_hse: read temperature; EOS table cache/eos_table_fullz.h5 (T_sw = 15019.647166203165 K)
-[   15.7s] column_hse: τ along inclined rays: μ 0.5000, azimuth 0.0°, t = (1.7321, 0.0000)
-[   15.7s] column_hse: integrated: columns_eos_failed = 0, columns_rk_refined = 22127, columns_rk_tol_not_met = 0, max_substeps = 32, tau_exp_tail_columns = 194522, tau_half_cell_columns = 59494, tau_zero_columns = 0
-[   16.0s] column_hse: residual done
-[   34.2s] column_hse: z(τ500 = 1) p1/p50/p99 = 22.3 / 103.3 / 154.9 km
-[  156.0s] column_hse: wrote out/modes/zview_col_mu05_inc.h5; status converged
-EXIT 0 wall 183 s

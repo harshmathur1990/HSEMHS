@@ -3,7 +3,7 @@
 # is below the uncropped atmosphere's 1.619 MK.
 [run]
 mode = "eos_table"
-output = "reports/gate1_table.h5"
+output = "out/gate1_table.h5"
 overwrite = true
 
 [input]

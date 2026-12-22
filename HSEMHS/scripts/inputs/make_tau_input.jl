@@ -1,5 +1,5 @@
 #=
-τ-grid input and its truth on the grid of a MULTI3D run of a Bifrost snapshot (design/tau/VIEWING_ANGLE_DESIGN.md §7):
+τ-grid input and its truth on the grid of a MULTI3D run of a Bifrost snapshot (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md §7):
 T and B on a log10 τ500 axis along the line of sight, one line of sight per column of the run, and the snapshot's z,
 ln P, ln ρ, T on the same levels.
 

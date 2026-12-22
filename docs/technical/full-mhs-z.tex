@@ -114,8 +114,7 @@ reproducible; tests check thread and rank invariance of the staggered gradient. 
 file, then each rank writes its hyperslab in turn); no parallel HDF5. Memory: the setup (\code{bif\_setup.jl}) reads the
 \emph{complete} raw input arrays ($T$ and three field components) on every rank before filling the distributed fields, so
 each rank needs that memory in addition to its share of the solver arrays. Multi-node: MPICH via \code{mpiexecjl} with the ssh
-launcher, each rank wrapped in \code{mhs\_rank.sh} (libfabric TCP on the IPoIB interface, node-local Julia), see
-\code{config/modes/README.md}.
+launcher, each rank wrapped in a script that selects libfabric TCP on the IPoIB interface and a node-local Julia.
 
 \section{Verification and performance}
 \begin{itemize}

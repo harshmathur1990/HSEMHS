@@ -31,8 +31,8 @@ Interface-parity reference for (mode, tag): `(ref, attrs)` with the standalone r
 (made by scripts/run.jl with configs/<mode>_<tag>.toml). Poisson modes: the standalone driver run now, in-process, with
 the same config on this machine and thread count (in a temporary directory, removed afterwards); its exit code must be 0
 or 2 and the output must exist. The iterative solves depend on the BLAS thread count and the CPU: on the sensitive,
-Φ-rule-stopped ltau 24x18 crop, z differs by 58 m max (4.2 m rms) at 4 vs 16 threads and 90 m (6.3 m) between hyades18
-and hyades20, so stored Poisson files are a record of one machine (`threads` attribute), not a portable
+Φ-rule-stopped ltau 24x18 crop, z differs by 58 m max (4.2 m rms) at 4 vs 16 threads and 90 m (6.3 m) between two
+nodes of one cluster, so stored Poisson files are a record of one machine (`threads` attribute), not a portable
 golden reference. This tests embedding-vs-standalone parity only; solver correctness is tested independently (Jacobians,
 direct systems, known equilibria: test_block, test_view, design §6.12).
 """

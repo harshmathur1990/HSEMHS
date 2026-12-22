@@ -1,4 +1,4 @@
-"""Accuracy against the step count from scripts/viewing/measure_steps.jl snapshots (design/tau/SOLVER_TIME_DESIGN.md §3).
+"""Accuracy against the step count from scripts/viewing/measure_steps.jl snapshots (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md §3).
 
 usage: python measure_analyse.py RUNDIR TRUTH.h5 INPUT.nc [LABEL]
 Per saved step: Φ/Φ₀, predicted decrease, CG its/rel, step and cumulative seconds; z(τ_LOS=1) rms error against the truth

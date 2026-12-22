@@ -1,4 +1,4 @@
-# Adjoint of the column HSE on the τ and mass axes (design/adjoint/02): the Heun column with its substeps frozen, the
+# Adjoint of the column HSE on the τ and mass axes (HSEMHS-Scripts/design/adjoint/02): the Heun column with its substeps frozen, the
 # τ-hydrostatic top closure by the implicit function theorem, the ptot alignment (with its median reference), the gauge,
 # and log τ on the mass axis. Included in module PoissonTau.
 
@@ -295,7 +295,7 @@ function gauge_vjp!(par, zbar, z, lt, logtau = nothing, ltbar = nothing)
 end
 
 # ======================================================================================================================
-# Poisson on the τ and mass axes (design/adjoint/03, Phase 5): reverse mode of the residuals of `evaluate!`
+# Poisson on the τ and mass axes (HSEMHS-Scripts/design/adjoint/03, Phase 5): reverse mode of the residuals of `evaluate!`
 # ======================================================================================================================
 
 """Adjoint of `dzcol!` (o = ∂f/∂z down each column): adds to f̄ and z̄ for the cotangent ō."""
@@ -650,7 +650,7 @@ function tau_newton_polish!(pr::TP, u, c; steps = 5, cg_tol = 1e-10, cg_maxit = 
 end
 
 """
-Implicit-function adjoint of the τ-grid solve at (u, c) for the slot cotangent xb (design/adjoint/03): returns the
+Implicit-function adjoint of the τ-grid solve at (u, c) for the slot cotangent xb (HSEMHS-Scripts/design/adjoint/03): returns the
 cotangents (X̄ (nt), ū₀ (nt: ln P at k ≤ kc, fixed, and the start state through the weights), z̄rel (kc), B̄) and the solve
 details. (u_start, c_start) is the state the solve started from, where the weights were formed.
 """

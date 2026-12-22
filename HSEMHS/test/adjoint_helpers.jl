@@ -1,4 +1,4 @@
-# Shared helpers for the equilibrium-adjoint tests (test_adjoint.jl, mpi/mpi_adjoint.jl); design/adjoint/04-validation.md.
+# Shared helpers for the equilibrium-adjoint tests (test_adjoint.jl, mpi/mpi_adjoint.jl); HSEMHS-Scripts/design/adjoint/04-validation.md.
 #
 # The check: for random output cotangents ȳ (every output, scaled relative to its value) and a random input direction
 # δa = (δ ln T, δB), compare ⟨ȳ, [F(a + hδa) − F(a − hδa)]/2h⟩ (two solves) with ⟨adjoint(ȳ), δa⟩ (one recorded solve
@@ -157,7 +157,7 @@ const INC8 = H.ViewOptions(mu = 0.8, azimuth_deg = 30.0, geometry = :inclined)
 const TIGHT_TAU = (max_steps = 80, stop = :gn, gn_tol = 1e-9, gn_consec = 1, cg_tol = 1e-10, cg_maxit = 400, qual_maxit = 400)
 const TIGHT_Z = (max_steps = 30, polish = 10)        # the Gauss–Newton solve stalls short of stationarity; the polish reaches it
 
-"""The case matrix of design/adjoint/04-validation.md. `tol` is the target of each case."""
+"""The case matrix of HSEMHS-Scripts/design/adjoint/04-validation.md. `tol` is the target of each case."""
 function adjoint_cases(; poisson = true)
     c(name, mode, grid; view = PPV, align = "ptot", anchor = :bottom, adapt = true, top = :exp_tail, B = true, tol, poisson = (;)) =
         (name = name, mode = mode, grid = grid, view = view, align = align, anchor = anchor, adapt = adapt, top = top, B = B,

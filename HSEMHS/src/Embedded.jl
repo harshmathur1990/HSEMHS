@@ -115,7 +115,7 @@ PoissonMassOptions(; logm_cut::Real = -0.5, kw...) = PoissonMassOptions(PoissonT
 const ColumnMassOptions = ColumnTauOptions
 
 """
-Viewing angle (design/tau/VIEWING_ANGLE_DESIGN.md): `mu` = cos θ of the line of sight, `azimuth_deg` = φ from +x toward
+Viewing angle (HSEMHS-Scripts/design/tau/VIEWING_ANGLE_DESIGN.md): `mu` = cos θ of the line of sight, `azimuth_deg` = φ from +x toward
 +y, `geometry` :plane_parallel (vertical columns, τ along the line of sight = τ_vertical/μ) or :inclined (slanted rays
 x = ξ + t_x z, y = η + t_y z through each footprint (ξ, η), t = tan θ (cos φ, sin φ)). τ-mode inputs then hold one line
 of sight per footprint on a common log10 τ_LOS axis, column-mass inputs on a common log10 m_LOS axis. The defaults (μ = 1) are the vertical view.
@@ -614,7 +614,7 @@ follow from (T, nₑ) through the EOS at every level, with no hydrostatic integr
 `res.ne` is then exactly the given nₑ; on the τ grid the heights are ∫ μ dτ/χ₅₀₀, gauged as usual.
 `start` (mhs-poisson-ltau, -logm): `:column_hse` (default) starts the solved region from the column HSE; `:previous` from the
 last valid solution of this workspace, corrected by the change of the column HSE (warm start for inversion loops,
-design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none. `status.stats["start"]` records which was used.
+HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none. `status.stats["start"]` records which was used.
 """
 function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx = nothing, By = nothing, Bz = nothing;
                          start::Symbol = :column_hse, lnne = nothing, record::Bool = false)

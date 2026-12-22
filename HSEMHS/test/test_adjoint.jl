@@ -1,4 +1,4 @@
-# Adjoint of the embedded equilibrium (design/adjoint): the building blocks against central differences, then every mode
+# Adjoint of the embedded equilibrium (HSEMHS-Scripts/design/adjoint): the building blocks against central differences, then every mode
 # end to end by the dot-product check of adjoint_helpers.jl (single rank here; mpi/mpi_adjoint.jl on 2 and 3 ranks).
 
 @isdefined(adjoint_dot_error) || include("adjoint_helpers.jl")
@@ -19,7 +19,7 @@ function fd_pair_error(f, x, dx, ybar, rhs; hs = (1e-3, 1e-4, 1e-5, 1e-6, 1e-7))
 end
 
 # ADJ_GROUP = units | cases | all (default) and ADJ_CASES (a regex on the case names) split the run, so that groups can
-# go to different hosts (test/scripts/adjoint_parallel.sh).
+# go to different hosts.
 const ADJ_GROUP = get(ENV, "ADJ_GROUP", "all")
 const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
 

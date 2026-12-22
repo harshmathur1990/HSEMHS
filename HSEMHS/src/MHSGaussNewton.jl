@@ -1,5 +1,5 @@
 # Gauss–Newton / Levenberg–Marquardt with inner preconditioned CG for the staggered MHS problem
-# (M6c remedy (i), reports/M6c_gate.md).
+# (M6c remedy (i), HSEMHS-Scripts/HSEMHS/reports/M6c_gate.md).
 #
 # Φ is a weighted sum of squares of residuals r(x): force R on faces (nonlinear), and the data and
 # regularizer residuals, which are linear in (u, B). The Gauss–Newton product is

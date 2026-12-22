@@ -1,4 +1,4 @@
-# Adjoint of the embedded equilibrium (design/adjoint): cotangents of the outputs of a recorded `solve_embedded!` pulled
+# Adjoint of the embedded equilibrium (HSEMHS-Scripts/design/adjoint): cotangents of the outputs of a recorded `solve_embedded!` pulled
 # back to its inputs (ln T, B), for every embedded mode. Column modes: the exact derivative of the recorded computation
 # with its discrete choices frozen (A1); Poisson modes: the implicit-function derivative at the returned state (A3).
 #
@@ -165,7 +165,7 @@ function state_vjp!(X̄, ū, bar, lT, lnP, eos; chibar = nothing)
     end
 end
 
-"""Column HSE on the τ or mass axis: outputs → (ln P, z) → alignment → columns (design/adjoint/02)."""
+"""Column HSE on the τ or mass axis: outputs → (ln P, z) → alignment → columns (HSEMHS-Scripts/design/adjoint/02)."""
 function column_tau_adjoint!(X̄, B̄, ws::EmbeddedWorkspace, bar)
     t = ws.tape; res = t.res; lT = t.lnT
     ū = fill!(buffer!(ws, :adj_u), 0.0)
@@ -231,7 +231,7 @@ function tau_problem(ws::EmbeddedWorkspace)
 end
 
 """mhs-poisson-ltau, -logm: outputs → gauge → heights and the stationary region → the fixed part and the weights → the
-column-HSE start (design/adjoint/03)."""
+column-HSE start (HSEMHS-Scripts/design/adjoint/03)."""
 function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_newton, stationary_tol)
     t = ws.tape; rec = t.rec; res = t.res; lT = t.lnT; par = ws.par; mass = mass_mode(ws.mode)
     st = res.status; kc = st.stats["cut_level"]; nk, ny, nx = size(lT)
@@ -282,7 +282,7 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
 end
 """
 τ₅₀₀ of the height grid from χ (vertical columns or inclined rays): its adjoint for the cotangent τ̄ of `res.tau500` adds
-χ̄ (design/adjoint/01).
+χ̄ (HSEMHS-Scripts/design/adjoint/01).
 """
 function height_tau_vjp!(χ̄, τ̄, ws::EmbeddedWorkspace, chi)
     o = ws.column; z = ws.axis; nk, ny, nx = size(chi)
@@ -419,7 +419,7 @@ _stationarity_text(a) = a.accepted ? "Newton decrement $(a.decrement)" :
     "no Newton decrement: its solve ended with $(a.flag) at relative residual $(a.rel) after $(a.its) iterations"
 
 """
-Poisson modes: the column-HSE start, the implicit-function adjoint of the solved region and the fixed part (design/adjoint/03).
+Poisson modes: the column-HSE start, the implicit-function adjoint of the solved region and the fixed part (HSEMHS-Scripts/design/adjoint/03).
 Keywords: `cg_tol` (1e-8), `cg_maxit` (1000) of the adjoint solve, `gauss_newton` (false), `stationary_tol` (1e-6: the
 largest undamped Newton decrement ½ GᵀΔ/Φ of the returned state reported as :stationary).
 """

@@ -41,7 +41,7 @@ $c=z_{k_c}$ per column, with $u_{k\le k_c}$ and $z_k-z_{k_c}$ ($k<k_c$) fixed. T
 \code{tau\_state!} ($\rho$, $n_e$, $\chi$ per node), \code{check\_fields!} (as in \code{column-hse-ltau}), and the output in the
 \code{column-hse-ltau} layout with the status attributes (Sect.~\ref{sec:stop}).
 
-\textbf{Viewing angle.} The input is one ray per pixel on a common $\log\tau_{\rm LOS}$ axis (contract in the README). With
+\textbf{Viewing angle.} The input is one ray per pixel on a common $\log\tau_{\rm LOS}$ axis (contract in the manual, Input files). With
 \code{geometry = "inclined"} the nodes of a ray sit at $x=\xi+t_xz$, $y=\eta+t_yz$, $t=\tan\theta(\cos\phi,\sin\phi)$, and the
 horizontal derivatives at fixed height carry the corresponding shear terms; \code{plane\_parallel} keeps every column vertical
 with $\tau_{\rm LOS}=\tau/\mu$. $\mu=1$ is exactly the vertical code path.
@@ -161,8 +161,8 @@ in the Jacobian the directional error was 100\,\% in magnetic regions and the so
 \end{itemize}
 
 \section{Results}
-\textbf{Consistent $\tau$ inputs} ($252^2\times95$, \code{IO/tau252}, \code{HSEMHS/reports/paper\_252\_2026-11-10}; release settings
-with \code{max\_steps} 100; 3 ranks $\times$ 32 threads per hyades node). $z(\tau{=}1)$ rms against the snapshot, column HSE
+\textbf{Consistent $\tau$ inputs} ($252^2\times95$, \code{IO/tau252}, \code{HSEMHS-Scripts: HSEMHS/reports/paper\_252\_2026-11-10}; release settings
+with \code{max\_steps} 100; 3 ranks $\times$ 32 threads per node). $z(\tau{=}1)$ rms against the snapshot, column HSE
 $\to$ MHS, and the magnetic depression (Bifrost's in brackets):
 \begin{center}\small
 \begin{tabular}{lccc}
@@ -178,13 +178,13 @@ $\mu=0.5$ inclined & 23.2 $\to$ 28.4\,km & $-15.4\to-50.4$ ($-49.3$)\,km & 34, c
 Horizontal force, $|F_h|/\rho g$ at $\log\tau$ $-3\ldots0$: column HSE 0.072, MHS 0.018, Bifrost 0.058. Cuts at $\mu=1$: $-5$ ends
 invalid (one folded column), $-6$ and no cut stall.
 
-\textbf{Full $504^2\times95$ cube} (29 Oct 2026, release table in the README): every $\mu$ tested gives a valid atmosphere but ends
+\textbf{Full $504^2\times95$ cube} (29 Oct 2026, release table in HSEMHS-Scripts: \code{design/tau/SOLVER\_TIME\_DESIGN.md}): every $\mu$ tested gives a valid atmosphere but ends
 \code{max\_iter} at 25 steps; 6.5--11.4\,min with \code{switch}, 20--26\,min with \code{fourier}, on one node (3 ranks $\times$ 32
 threads), 6--8\,GB per rank. Timings at $252^2$ after the threading of 25 Nov: Sect.~\ref{sec:parallel}.
 
 \section{Design history}
 \begin{enumerate}
-\item Fixed point (\code{scripts/poisson/poisson\_tau.jl}): map to a height grid, Poisson solve there, re-integrate the
+\item Fixed point (\code{HSEMHS-Scripts: HSEMHS/scripts/poisson/poisson\_tau.jl}): map to a height grid, Poisson solve there, re-integrate the
 $\tau$ columns, repeat. Each pass is a full Poisson solve (1\,h on the full cube), and it diverged where $\Lv$ carries the
 gas: the heights were integrated with a pressure that was then replaced. A corrected variant (heights integrated with the Poisson
 pressure) settled but lifted the strong-field columns instead of depressing them (median $+400$\,km above the cube mean for

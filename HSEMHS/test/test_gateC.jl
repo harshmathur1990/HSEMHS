@@ -82,7 +82,7 @@ end
     @test f_p > f_eq                                              # (a) the objective sees the mode
     @test t_p[4] + t_p[5] > t_eq[4] + t_eq[5]                     #     ... through the regularizers
     a_u0 = abs(H.checker_amp(par, w.u, ueq)); a_b0 = abs(H.checker_amp(par, xp[4], xeq[4]))
-    # B-first continuation (reports/M4a_c3_remedies.md): without it the joint solve drifts into a
+    # B-first continuation (HSEMHS-Scripts/HSEMHS/reports/M4a_c3_remedies.md): without it the joint solve drifts into a
     # collapsed-pressure trap; with it the pressure mode decays, but the B checkerboard (a null
     # mode of the collocated curl) does not, so (b) still fails for b̃
     r1, r = H.lbfgs_continuation!(pb, w, xp; b_first_iter = 500, opts = H.LBFGSOptions(max_iter = 1500))
@@ -90,7 +90,7 @@ end
     @info "C3" a_u0 a_u a_b0 a_b status = r.status iters = r.iterations
     @test a_u <= 1e-3 * a_u0                                      # (b) decay by ≥ 10³ (pressure mode)
     # (b) cannot hold for B on the collocated scheme: the checkerboard is a null mode of the centred curl, so nothing
-    # drives it down (1e-3 → 3.2e-4 in 1500 iterations). That is the D9 trigger (reports/M4a_c3_remedies.md) and why the
+    # drives it down (1e-3 → 3.2e-4 in 1500 iterations). That is the D9 trigger (HSEMHS-Scripts/HSEMHS/reports/M4a_c3_remedies.md) and why the
     # run modes use the staggered scheme (M6), whose Gate C3 passes (test_gateC_staggered.jl). Checked here as the known
     # behaviour of this comparison scheme: the mode is damped a little but survives.
     @test 1e-3 * a_b0 < a_b < a_b0

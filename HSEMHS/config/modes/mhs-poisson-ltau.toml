@@ -25,7 +25,7 @@ logtau_cut = -4.0                 # vertical depth of the cut (cut_frame = "vert
 # forcing = "ew"
 # precond = "switch"
 
-# [view]                          # line of sight (default: vertical, mu = 1); see the root README
+# [view]                          # line of sight (default: vertical, mu = 1); see Configuration in the manual
 # mu = 0.3
 # azimuth_deg = 0.0
 # geometry = "inclined"
