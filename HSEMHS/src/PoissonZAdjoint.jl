@@ -137,7 +137,7 @@ function newton_decrement(op, par, pr, G, Φ; tol = 1e-3, maxit = 1000)
     Φ == 0 && return result(0.0, true, :zero_objective, 0, 0.0)
     δ = zeros(size(G)); flag = Ref(:none)
     its, rel = pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = tol, maxit = maxit, flag = flag)
-    d = -gdot(par, G, δ) / (2Φ)
+    d = -gdot(par, G, δ) / (2Φ) + 0.0                                # no negative zero for a zero gradient
     ended = flag[] in (:converged, :start_within_tol, :zero_rhs) || (flag[] === :maxit && rel <= 1e-2)
     return result(d, ended && isfinite(d) && d >= 0, flag[], its, rel)
 end
