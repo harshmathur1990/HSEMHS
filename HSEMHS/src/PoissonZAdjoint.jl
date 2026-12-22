@@ -126,7 +126,8 @@ returned state u, returns (X̄R, L̄x, L̄y, L̄z, ū0) — the cotangents of ln
 (through the weights' median columns and the anchor constraint) — and the CG outcome. `gauss_newton = true` replaces
 the Hessian by its Gauss–Newton part.
 """
-function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false, fixed_scales = false)
+function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, gauss_newton = false, fixed_scales = false,
+                        decrement = nothing)
     par = pr.par; n, ny, nx = pr.n, pr.ny, pr.nx
     op = newton_ops(pr, u; gauss_newton = gauss_newton)
     c = op.c; cc = op.cc
@@ -136,12 +137,17 @@ function stationary_vjp(pr::Prob, u, u0, ub; cg_tol = 1e-10, cg_maxit = 1000, ga
     flag = Ref(:none)
     its, rel = pcg!(op.Hop!, op.Mop!, par, pr, λ, b; tol = cg_tol, maxit = cg_maxit, flag = flag)
     κ = gsum(par, sum(c .* (ub .- op.hv!(similar(u), λ)))) / cc        # the anchor multiplier: H λ + κ c = ū
-    # stationarity of u: the relative decrease ½ GᵀΔ/Φ one undamped Newton step (anchor mean fixed) predicts
-    G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
-    gradphi!(G, pr, u, Rx, Ry, Rz); Φ = phi(pr, Rx, Ry, Rz)
-    δ = zeros(n, ny, nx)
-    pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = 1e-3, maxit = 200)          # its size only
-    dec = -gdot(par, G, δ) / (2Φ)
+    # stationarity of u: the relative decrease ½ GᵀΔ/Φ one undamped Newton step (anchor mean fixed) predicts (`decrement`:
+    # given, the record's, HSEMHS.recorded_decrement)
+    dec = if decrement === nothing
+        G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(n - 1, ny, nx)
+        gradphi!(G, pr, u, Rx, Ry, Rz); Φ = phi(pr, Rx, Ry, Rz)
+        δ = zeros(n, ny, nx)
+        pcg!(op.Hop!, op.Mop!, par, pr, δ, op.proj!(-G); tol = 1e-3, maxit = 200)          # its size only
+        -gdot(par, G, δ) / (2Φ)
+    else
+        Float64(decrement)
+    end
     # mixed term −(∂G/∂a)ᵀ λ = −d/dε ∇ₐΦ(u + ελ), and the weights' share −d/dε (Sc, Sf)(u + ελ)
     vm = gmax(par, maximum(abs, λ)); ε = 1e-7 * max(scale, 1.0) / max(vm, 1e-300)
     p = gradphi_a(pr, u .+ ε .* λ); m = gradphi_a(pr, u .- ε .* λ)

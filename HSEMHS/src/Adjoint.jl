@@ -260,7 +260,8 @@ function poisson_tau_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_n
     else
         Xb, u0b, zrelb2, Bb, cg = PoissonTau.tau_stationary_vjp(pr, res.lnP, c, xb, rec.u_start, c0; cg_tol = cg_tol,
                                                                 cg_maxit = cg_maxit, gauss_newton = gauss_newton,
-                                                                fixed_scales = get(st.stats, "layer_scales_fixed", false))
+                                                                fixed_scales = get(st.stats, "layer_scales_fixed", false),
+                                                                decrement = recorded_decrement(ws))
         X̄ .+= Xb; ū0 .+= u0b; zrelb .+= zrelb2
         for k in 1:3
             B̄[k] .+= Bb[k]
@@ -332,9 +333,85 @@ accepted unchanged has no solve and no decrement: :stationary.
 """
 function stationarity(info, tol)
     haskey(info, "newton_decrement") || return :stationary
-    dec = info["newton_decrement"]; flag = Symbol(info["cg_flag"]); rel = info["cg_rel"]
-    cg_ok = flag in (:converged, :start_within_tol, :zero_rhs) || (flag === :maxit && rel <= 1e-6)
-    return isfinite(dec) && dec <= tol && cg_ok ? :stationary : :not_stationary
+    dec = info["newton_decrement"]
+    return isfinite(dec) && dec <= tol && cg_accepted(Symbol(info["cg_flag"]), info["cg_rel"]) ? :stationary : :not_stationary
+end
+
+"""A derivative's linear solve (`pcg!`) that ended normally: converged, or at its iteration limit with a relative
+residual ≤ 1e-6. The abnormal exits (an indefinite Hessian, a preconditioner breakdown, non-finite values) are not."""
+cg_accepted(flag::Symbol, rel) = flag in (:converged, :start_within_tol, :zero_rhs) || (flag === :maxit && rel <= 1e-6)
+
+# ---- the recorded stationary problem, shared by the adjoint and the tangent -------------------------------------------
+# Built once per record (in `ws.cache`, dropped by `end_record!` at the next solve): the problem at the returned state with
+# its Newton operators (exact Hessian products, the preconditioner), and the undamped Newton decrement of that state.
+
+"""Drops what the workspace keeps of the record (`solve_embedded!`: any solve ends the previous record)."""
+function end_record!(ws::EmbeddedWorkspace)
+    ws.tape = nothing
+    delete!(ws.cache, :record_newton); delete!(ws.cache, :record_decrement); delete!(ws.cache, :record_scales)
+    return ws
+end
+
+"""The height-grid problem of the recorded mhs-poisson-z solve (`zprob` at its start, weights formed there): returns it
+and the start ln P of the solved region."""
+function z_problem(ws::EmbeddedWorkspace)
+    t = ws.tape; res = t.res; o = ws.poisson; st = res.status
+    Lx, Ly, Lz = PoissonZ.lorentz(ws.par, t.Bx, t.By, t.Bz, ws.axis, ws.dx, ws.dy)
+    pr, u0R, _, _, _ = PoissonZ.zprob(ws.par, ws.eos, ws.g, t.lnT, Lx, Ly, Lz, res.Pgas_start, ws.axis, ws.dx, ws.dy;
+                                     zcut = o.z_cut_m, anchor_w = o.anchor_w, S = ws.fft,
+                                     layer_scales = get(st.stats, "layer_scales_fixed", false) ? st.stats["layer_scales"] : nothing)
+    return pr, u0R
+end
+
+"""
+The recorded Poisson solve's stationary problem at its returned state and its exact Newton operators (collective; once
+per record): `(pr, op, u, c)` with `c` the cut heights (τ and mass axes; `nothing` on the height grid) and `u` the state the
+operators are formed at (the solved region's ln P on the height grid). Each use restores the problem's state first
+(`restore_newton!`), since the Hessian products move it.
+"""
+function recorded_newton(ws::EmbeddedWorkspace)
+    r = get(ws.cache, :record_newton, nothing); r === nothing || return r
+    t = ws.tape; res = t.res; st = res.status; kc = st.stats["cut_level"]
+    r = if height_mode(ws.mode)
+        pr, _ = z_problem(ws); u = res.lnP[kc:end, :, :]
+        (pr = pr, op = PoissonZ.newton_ops(pr, u), u = u, c = nothing)
+    else
+        pr, _ = tau_problem(ws); u = copy(res.lnP); c = (res.z .+ get(st.stats, "gauge_shift_m", 0.0))[kc, :, :]
+        PoissonTau.evaluate!(pr, u, c)
+        (pr = pr, op = PoissonTau.tau_newton_ops(pr, u, c), u = u, c = c)
+    end
+    ws.cache[:record_newton] = r
+    return r
+end
+
+"""Puts the recorded problem back at the state its Newton operators were formed at."""
+restore_newton!(r) = r.c === nothing ? PoissonZ.eos!(r.pr, r.pr.q, r.pr.qd, r.pr.ex, r.u) : PoissonTau.evaluate!(r.pr, r.u, r.c)
+
+"""
+The undamped Newton decrement ½ GᵀΔ/Φ of the recorded Poisson solve's returned state (collective; once per record, shared
+by the adjoint and the tangent): NaN for a start accepted unchanged (no solve; :stationary), else the decrement
+`stationarity` compares with its tolerance (Δ from a loose solve: its size only).
+"""
+function recorded_decrement(ws::EmbeddedWorkspace)
+    d = get(ws.cache, :record_decrement, nothing); d === nothing || return d::Float64
+    st = ws.tape.res.status
+    dec = if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0
+        NaN
+    else
+        r = recorded_newton(ws); restore_newton!(r); pr = r.pr; par = ws.par
+        if r.c === nothing
+            u = r.u; G = similar(u); Rx, Ry, Rz = similar(u), similar(u), zeros(pr.n - 1, pr.ny, pr.nx)
+            PoissonZ.gradphi!(G, pr, u, Rx, Ry, Rz); Φ = PoissonZ.phi(pr, Rx, Ry, Rz)
+        else
+            G = r.op.grad(r.u, r.c); Φ = PoissonTau.evaluate!(pr, r.u, r.c)[1]
+        end
+        δ = zeros(size(G))
+        PoissonZ.pcg!(r.op.Hop!, r.op.Mop!, par, pr, δ, r.op.proj!(-G); tol = 1e-3, maxit = 200)
+        restore_newton!(r)
+        -PoissonTau.gdot(par, G, δ) / (2Φ)
+    end
+    ws.cache[:record_decrement] = dec
+    return dec
 end
 
 """
@@ -364,14 +441,12 @@ function poisson_z_adjoint!(X̄, B̄, ws, bar, info; cg_tol, cg_maxit, gauss_new
     if st.steps == 0 && get(st.stats, "polish_steps", 0) == 0         # start accepted as it is below the cut (unpolished)
         ū0[R, :, :] .+= ū[R, :, :]
     else
-        Lx, Ly, Lz = PoissonZ.lorentz(par, t.Bx, t.By, t.Bz, z, ws.dx, ws.dy)
         fixed = get(st.stats, "layer_scales_fixed", false)
-        pr, u0R, _, _, _ = PoissonZ.zprob(par, ws.eos, ws.g, lT, Lx, Ly, Lz, res.Pgas_start, z, ws.dx, ws.dy;
-                                         zcut = o.z_cut_m, anchor_w = o.anchor_w, S = ws.fft,
-                                         layer_scales = fixed ? st.stats["layer_scales"] : nothing)
+        dec = recorded_decrement(ws)
+        pr, u0R = z_problem(ws)
         Xb, Lxb, Lyb, Lzb, u0b, cg = PoissonZ.stationary_vjp(pr, res.lnP[R, :, :], u0R, ū[R, :, :]; cg_tol = cg_tol,
                                                             cg_maxit = cg_maxit, gauss_newton = gauss_newton,
-                                                            fixed_scales = fixed)
+                                                            fixed_scales = fixed, decrement = dec)
         X̄[R, :, :] .+= Xb
         ū0[R, :, :] .+= u0b
         L̄ = (zeros(size(lT)), zeros(size(lT)), zeros(size(lT)))

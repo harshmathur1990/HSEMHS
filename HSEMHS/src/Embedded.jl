@@ -619,7 +619,7 @@ design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none
 function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx = nothing, By = nothing, Bz = nothing;
                          start::Symbol = :column_hse, lnne = nothing, record::Bool = false)
     t0 = time()
-    ws.tape = nothing                                                 # any solve ends the previous record
+    end_record!(ws)                                                   # any solve ends the previous record
     par = ws.par; b = par.block; shp = (length(ws.axis), b.ny, b.nx)
     colt = ws.mode in (:column_hse_ltau, :column_hse_logm)
     needB = lnne === nothing && (poisson_mode(ws.mode) || (colt && ws.column.align == "ptot"))

@@ -103,6 +103,25 @@ function shear_levels_t(par::ParCtx, Obar::AbstractArray{Float64,3}, z, dx, dy, 
 end
 
 """
+    inclined_tau_jvp!(taudot, par, chi, chidot, z, dx, dy, mu, t, ttm) -> taudot
+
+Tangent of `inclined_tau!` (collective) at `chi` along `chidot`, with the top-closure methods `ttm` of the forward rays
+frozen (the transpose of `inclined_tau_vjp!`): the shears are fixed linear maps, the columns `tau_column_jvp!`.
+"""
+function inclined_tau_jvp!(taudot, par::ParCtx, chi, chidot, z, dx, dy, mu, t, ttm)
+    nz, ny, nx = size(chi)
+    sh = shear_levels(par, chi, z, dx, dy, t, 1.0); shd = shear_levels(par, chidot, z, dx, dy, t, 1.0)
+    tcd = zeros(nz, ny, nx)
+    @cols i j nx ny begin
+        @inbounds begin
+            tau_column_jvp!(@view(tcd[:, j, i]), @view(sh[:, j, i]), @view(shd[:, j, i]), z, ttm[j, i]; mu = mu)
+        end
+    end
+    taudot .= shear_levels(par, tcd, z, dx, dy, t, -1.0)
+    return taudot
+end
+
+"""
     inclined_tau_vjp!(chibar, taubar, par, chi, z, dx, dy, mu, t, ttm) -> chibar
 
 Adjoint of `inclined_tau!` (collective): adds to `chibar` the χ cotangent of the τ cotangent `taubar`, with the top-closure

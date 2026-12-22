@@ -1,4 +1,5 @@
-# Forward tangent of recorded column hydrostatic equilibrium. No perturbed reconstructions.
+# Forward tangent of the recorded equilibrium: column HSE (analytic, no perturbed reconstructions) and the Poisson modes
+# (the implicit-function tangent with the full Hessian, its products and mixed term by central differences).
 
 """Replay a recorded Heun column and propagate a ln-temperature direction, including state-dependent step lengths.
 `buf`: scratch (ln P, z of length n and the substep states, two vectors) reused across columns, else allocated."""
@@ -81,16 +82,25 @@ function _median_reference_tangent(ws,lpt,ld,n)
     reference,P.gsum(ws.par,sum(weights.*vec(ld[n,:,:])))
 end
 
-"""Analytic tangent of the last recorded solve in ln-temperature and magnetic directions: column HSE on log tau or
-column mass, and the Poisson modes on them (mhs-poisson-ltau, -logm: the implicit-function tangent of the stationary
-point, the transpose of `adjoint_embedded!`'s). All arrays are rank-local (vertical,y,x).
+"""Tangent of the last recorded solve in ln-temperature and magnetic directions (collective): column HSE on log τ, column
+mass or the height grid (analytic: the recorded steps replayed, no perturbed reconstructions), and the Poisson modes
+(mhs-poisson-ltau, -logm, -z: the implicit-function tangent of the stationary point, the transpose of
+`adjoint_embedded!`'s, with the full Hessian; its Hessian products, its mixed term ∂G/∂a δa and the heights of the
+solution are directional central differences, the layer medians' derivatives analytic with the adjoint's quantile
+weights, τ₅₀₀ on the height grid analytic at the recorded top closures). All arrays are rank-local (vertical,y,x).
 The record, EOS cells, step branches, quantile ties and pressure boundary match adjoint_embedded!.
-Bx, By, Bz: the B direction (none: zero). `out`: an `EquilibriumCotangent` of an earlier call to overwrite, instead of a
-new one (the tangents are returned in its fields)."""
-function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=nothing,out=nothing)
+Bx, By, Bz: the B direction (none: zero; a rank without one while another has one takes zeros). `out`: an
+`EquilibriumCotangent` of an earlier call to overwrite, instead of a new one (the tangents are returned in its fields).
+The Poisson modes differentiate the stationary point, as the adjoint does: a recorded state that is not stationary (its
+undamped Newton decrement above `stationary_tol`, `recorded_decrement`) or an implicit-function solve that ends
+abnormally (`cg_accepted`) has no such tangent, and `on_not_stationary` decides as in `adjoint_embedded!`: `:error`
+(default) refuses, `:warn` returns it with a warning, `:ignore` silently."""
+function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=nothing,out=nothing,
+        on_not_stationary::Symbol=:error,stationary_tol::Real=1e-6)
     Bs=(Bx,By,Bz)
     agree(ws.par.comm,"tangent_embedded!") do
         ws.mode in EMBEDDED_MODES || invalid("no analytic tangent for mode :$(ws.mode)")
+        on_not_stationary in (:error,:warn,:ignore) || invalid("on_not_stationary must be :error, :warn or :ignore, got :$on_not_stationary")
         ws.tape!==nothing && ws.tape.valid && !ws.tape.ne_given || invalid("tangent needs a valid recorded solve")
         if gn_mode(ws.mode)
             po=ws.poisson isa PoissonMassOptions ? ws.poisson.opts : ws.poisson   # not `o`: the function assigns that, a capture would box it
@@ -105,10 +115,28 @@ function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=not
     # a new name: the do-block above captures `out`, and assigning a captured variable again would box it
     o=out===nothing ? EquilibriumCotangent(ws) : out
     out===nothing || for nm in COTANGENT_FIELDS;fill!(getfield(o,nm)::Array{Float64,3},0.0);end
-    Bd=all(isnothing,Bs) ? nothing : Bs
-    gn_mode(ws.mode) ? _poisson_tau_tangent!(o,ws,ws.tape,Xd,Bd) : height_mode(ws.mode) ? _height_tangent!(o,ws,ws.tape,Xd,Bd) :
-        _tangent!(o,ws,ws.tape,Xd,Bd)
+    # every rank takes the same path (the same collectives): with a B direction on any rank, the others take zeros
+    Bd=PoissonTau.gmax(ws.par,all(isnothing,Bs) ? 0.0 : 1.0)==0 ? nothing :
+        all(isnothing,Bs) ? (zeros(size(Xd)),zeros(size(Xd)),zeros(size(Xd))) : Bs
+    if gn_mode(ws.mode) || ws.mode===:mhs_poisson_z
+        st=ws.tape.res.status
+        if !(st.steps==0 && get(st.stats,"polish_steps",0)==0)             # a solve (a start accepted is stationary)
+            dec=recorded_decrement(ws)
+            isfinite(dec) && dec<=stationary_tol || _not_stationary(on_not_stationary,"tangent_embedded!($(ws.mode)): "*
+                "the recorded solve is not at the stationary point the tangent differentiates (Newton decrement $dec > "*
+                "$stationary_tol); its tangent would be wrong. Solve with polish ≥ 3 in the Poisson options")
+        end
+    end
+    gn_mode(ws.mode) ? _poisson_tau_tangent!(o,ws,ws.tape,Xd,Bd,on_not_stationary) :
+        height_mode(ws.mode) ? _height_tangent!(o,ws,ws.tape,Xd,Bd,on_not_stationary) : _tangent!(o,ws,ws.tape,Xd,Bd)
 end
+
+"""Refuses (`on` = :error), warns (:warn) or passes (:ignore) a tangent without the derivative it claims (`msg`). Every
+rank decides alike: the decrement and the solves' outcomes are global."""
+_not_stationary(on,msg)=on===:ignore ? nothing : on===:error ? invalid(msg) : (@warn(msg); nothing)
+
+"""The largest |B direction| over every rank (one reduction on every rank, a direction or not)."""
+_gmaxabs_B(par,Bd)=PoissonTau.gmax(par,Bd===nothing ? 0.0 : maximum(b->maximum(abs,b;init=0.0),Bd))
 
 # the body of tangent_embedded!, behind a function barrier: ws.tape is untyped, its fields are concrete here
 function _tangent!(out,ws,t,Xd,Bd)
@@ -177,8 +205,8 @@ end
 # The transpose, step for step, of `poisson_tau_adjoint!` (design/adjoint/03): the column-HSE start (its own tangent, at
 # the column's ln P), the parameters of the stationary problem it fixes (ln T, B, ln P at the cut, the heights above it,
 # the weights formed at the start), the implicit-function tangent of the stationary point, H δx = −(∂G/∂a) δa, whose mixed
-# term is the central difference of the exact gradient G with the parameters moved (as the adjoint's mixed term), and the
-# heights of the solution, the gauge and the outputs.
+# term is the central difference of the exact gradient G with the parameters moved (as the adjoint's mixed term) and the
+# layer scales moved along their analytic tangents, and the heights of the solution, the gauge and the outputs.
 
 """The tangent of the column-HSE start of the recorded Poisson solve: its ln P (ud) and gauged heights (zd)."""
 function _column_start_tangent!(ud,zd,ws,t,Xd,Bd,lnP)
@@ -206,21 +234,64 @@ function _mass_logtau_tangent(ws,X,u,Xd,ud)
 end
 
 """The stationary problem of the recorded solve with its parameters moved by s along their tangents: ln T + s Xd,
-B + s Bd, the start (heights z_start + s zd0, ln P u_start + s ud0, where the weights are formed). Returns it and its
-start cut heights."""
-function _moved_tau_problem(ws,t,s,Xd,Bd,ud0,zd0)
+B + s Bd, the start (heights z_start + s zd0, ln P u_start + s ud0, where the weights are formed), its layer scales the
+recorded fixed ones or `scales` moved along their tangents (`_tau_scales_tangent`). Returns it and its start cut heights."""
+function _moved_tau_problem(ws,t,s,Xd,Bd,ud0,zd0,scales)
     P=PoissonTau; rec=t.rec; o=ws.poisson; st=t.res.status
     pre=o.precond==:switch ? :block : o.precond
-    mv(a,d)=d===nothing ? copy(a) : a.+s.*d
-    pr,c0=P.tp_setup(ws.par,ws.eos,ws.g,ws.axis,mv(t.lnT,Xd),mv(t.Bx,Bd===nothing ? nothing : Bd[1]),
-        mv(t.By,Bd===nothing ? nothing : Bd[2]),mv(t.Bz,Bd===nothing ? nothing : Bd[3]),mv(rec.z_start,zd0),ws.dx,ws.dy;
+    mv(a,d)=a.+s.*d
+    # the record's own B when it does not move (the problem never writes it)
+    B=Bd===nothing ? (t.Bx,t.By,t.Bz) : (mv(t.Bx,Bd[1]),mv(t.By,Bd[2]),mv(t.Bz,Bd[3]))
+    pr,c0=P.tp_setup(ws.par,ws.eos,ws.g,ws.axis,mv(t.lnT,Xd),B...,mv(rec.z_start,zd0),ws.dx,ws.dy;
         logtau_cut=los_cut(o,ws.view.mu),S=ws.fft,mu=ws.view.mu,slant=slant(ws.view),precond=pre,klow=o.klow,mass=mass_mode(ws.mode))
     P.evaluate!(pr,mv(rec.u_start,ud0),c0)
-    P.tp_weights!(pr,ws.g,ws.dx;scales=get(st.stats,"layer_scales_fixed",false) ? st.stats["layer_scales"] : nothing)
+    P.tp_weights!(pr,ws.g,ws.dx;scales=scales===nothing ? st.stats["layer_scales"] :
+        (H=scales.H.+s.*scales.Hd,dz=scales.dz.+s.*scales.dzd))
     pr,c0
 end
 
-function _poisson_tau_tangent!(out,ws,t,Xd,Bd;cg_tol=1e-8,cg_maxit=1000)
+"""
+The ingredients of the layer scales' tangents of the recorded τ-grid solve (once per record): the medians H̄ of P/(ρ g)
+and Δz̄ of the face heights that `tp_weights!` formed at the start, the weights of their order statistics in each column
+(`gquantile_vjp`: the adjoint's, ties split equally) and the partials of P/(ρ g) and of the faces' a (Δz_f = Δℓ_f/2
+(a_f + a_f+1), ∂ln a = −∂ln χ) in (ln T, ln P) at the layers' nodes.
+"""
+function _tau_scale_record(ws)
+    r=get(ws.cache,:record_scales,nothing); r===nothing || return r
+    P=PoissonTau; par=ws.par; pr,_=tau_problem(ws)             # evaluated at the start
+    kc,n1,nt,ny,nx=pr.kc,pr.n1,pr.nt,pr.ny,pr.nx; u0=ws.tape.rec.u_start
+    Hq=1 ./(pr.g.*pr.q); dz=pr.z[kc:nt-1,:,:].-pr.z[kc+1:nt,:,:]
+    Hw=zeros(n1,ny,nx); Zw=zeros(n1-1,ny,nx)
+    for m in 1:n1; Hw[m,:,:].=reshape(P.gquantile_vjp(par,vec(Hq[m,:,:]),0.5,1.0),ny,nx); end
+    for f in 1:n1-1; Zw[f,:,:].=reshape(P.gquantile_vjp(par,vec(dz[f,:,:]),0.5,1.0),ny,nx); end
+    node=[P.node(pr,m) for m in 1:n1]; half=[pr.dl[node[f]]/2 for f in 1:n1-1]
+    HX=zeros(n1,ny,nx); HY=zeros(n1,ny,nx); AX=zeros(n1,ny,nx); AY=zeros(n1,ny,nx)
+    for i in 1:nx,j in 1:ny,m in 1:n1
+        k=node[m]
+        _,_,_,rX,rY,_,_,cX,cY,_=state_d(pr.tab,pr.lT[k,j,i],u0[k,j,i]); ccX,ccY=pr.mass ? (rX,rY) : (cX,cY)
+        HX[m,j,i]=-Hq[m,j,i]*rX; HY[m,j,i]=-Hq[m,j,i]*(rY-1)                       # ∂(1/(g q)) = −(1/(g q)) ∂ln q
+        AX[m,j,i]=-pr.a[m,j,i]*ccX; AY[m,j,i]=-pr.a[m,j,i]*ccY                    # ∂a = −a ∂ln χ
+    end
+    r=(H=P.gmedians(par,Hq),dz=P.gmedians(par,dz),Hw=Hw,Zw=Zw,node=node,half=half,HX=HX,HY=HY,AX=AX,AY=AY)
+    ws.cache[:record_scales]=r
+end
+
+"""The recorded τ-grid solve's layer scales and their tangents (Hd, dzd) along the start's (ln T, ln P) tangent (Xd, ud0):
+each median's tangent is its order statistics' weighted tangent, as the adjoint differentiates it."""
+function _tau_scales_tangent(ws,Xd,ud0)
+    r=_tau_scale_record(ws); par=ws.par; n1,ny,nx=size(r.Hw)
+    Hd=zeros(n1); dzd=zeros(n1-1); ad=zeros(n1)
+    for i in 1:nx,j in 1:ny
+        for m in 1:n1
+            k=r.node[m]; ad[m]=r.AX[m,j,i]*Xd[k,j,i]+r.AY[m,j,i]*ud0[k,j,i]
+            Hd[m]+=r.Hw[m,j,i]*(r.HX[m,j,i]*Xd[k,j,i]+r.HY[m,j,i]*ud0[k,j,i])
+        end
+        for f in 1:n1-1; dzd[f]+=r.Zw[f,j,i]*r.half[f]*(ad[f]+ad[f+1]); end
+    end
+    (H=r.H,dz=r.dz,Hd=PoissonTau.gsum(par,Hd),dzd=PoissonTau.gsum(par,dzd))
+end
+
+function _poisson_tau_tangent!(out,ws,t,Xd,Bd,on;cg_tol=1e-8,cg_maxit=1000)
     P=PoissonTau; res=t.res; X=t.lnT; par=ws.par; mass=mass_mode(ws.mode); st=res.status
     nk,ny,nx=size(X); kc=st.stats["cut_level"]
     lnP0=log.(res.Pgas_start)
@@ -231,35 +302,39 @@ function _poisson_tau_tangent!(out,ws,t,Xd,Bd;cg_tol=1e-8,cg_maxit=1000)
     zpd=zeros(size(X))                                            # the tangent of the heights before the final gauge
     gmaxabs(a)=P.gmax(par,maximum(abs,a;init=0.0))
     bscale=max(gmaxabs(t.Bx),gmaxabs(t.By),gmaxabs(t.Bz),1e-6)
-    pscale=max(gmaxabs(Xd),gmaxabs(ud0),gmaxabs(zd0)/1e5,Bd===nothing ? 0.0 : maximum(gmaxabs,Bd)/bscale)
+    pscale=max(gmaxabs(Xd),gmaxabs(ud0),gmaxabs(zd0)/1e5,_gmaxabs_B(par,Bd)/bscale)
     if (st.steps==0 && get(st.stats,"polish_steps",0)==0) || pscale==0     # the start accepted: the solution is the start
         ud.=ud0; zpd.=zd0
     else
+        scales=get(st.stats,"layer_scales_fixed",false) ? nothing : _tau_scales_tangent(ws,Xd,ud0)
         # the mixed term: the gradient at the solution with the parameters moved (u at and above the cut: the start's)
         ε=P.HVP_STEP[]/pscale
-        function moved_gradient(s)
-            pr,_=_moved_tau_problem(ws,t,s*ε,Xd,Bd,ud0,zd0)
-            us=copy(u); @views us[1:kc,:,:].+=(s*ε).*ud0[1:kc,:,:]
+        prp,_=_moved_tau_problem(ws,t,ε,Xd,Bd,ud0,zd0,scales); prm,_=_moved_tau_problem(ws,t,-ε,Xd,Bd,ud0,zd0,scales)
+        function moved_gradient(pr,s)
+            us=copy(u); @views us[1:kc,:,:].+=s.*ud0[1:kc,:,:]
             g=P.resid_vjp(pr,us,c); P.to_slots(pr,g.cbar,g.ubar)
         end
-        m=(moved_gradient(1).-moved_gradient(-1))./(2ε)
-        pr,_=_moved_tau_problem(ws,t,0.0,Xd,Bd,ud0,zd0)
-        op=P.tau_newton_ops(pr,u,c)
+        m=(moved_gradient(prp,ε).-moved_gradient(prm,-ε))./(2ε)
+        r=recorded_newton(ws); restore_newton!(r); op=r.op
         δ=zeros(size(m)); flag=Ref(:none)
-        P.pcg!(op.Hop!,op.Mop!,par,pr,δ,op.proj!(.-m);tol=cg_tol,maxit=cg_maxit,flag=flag)
+        its,rel=P.pcg!(op.Hop!,op.Mop!,par,r.pr,δ,op.proj!(.-m);tol=cg_tol,maxit=cg_maxit,flag=flag)
+        restore_newton!(r)
+        cg_accepted(flag[],rel) || _not_stationary(on,"tangent_embedded!($(ws.mode)): the implicit-function solve ended "*
+            "with $(flag[]) at relative residual $rel after $its iterations; its tangent would be wrong")
         # the null modes of the cut heights are the start's
         for (N,n2) in zip(op.nulls,op.nn)
             δ[1,:,:].+=(P.gsum(par,sum(N.*@view(zd0[kc,:,:])))/n2).*N
         end
         ud.=ud0; @views ud[kc+1:nk,:,:].=δ[2:end,:,:]
         # the heights of the solution (z_kc = c, c + zrel above, the trapezoid of a below): central differences of
-        # `evaluate!` with the state and the parameters moved together
-        ε2=P.HVP_STEP[]/max(pscale,gmaxabs(@view δ[2:end,:,:]),gmaxabs(@view δ[1,:,:])/1e5)
-        function moved_heights(s)
-            pr,_=_moved_tau_problem(ws,t,s*ε2,Xd,Bd,ud0,zd0)
-            P.evaluate!(pr,u.+(s*ε2).*ud,c.+(s*ε2).*@view(δ[1,:,:])); copy(pr.z)
-        end
-        zpd.=(moved_heights(1).-moved_heights(-1))./(2ε2)
+        # `evaluate!` with the state and the parameters moved together, on the mixed term's moved problems when its step
+        # suits the state's tangent too
+        dscale=max(gmaxabs(@view δ[2:end,:,:]),gmaxabs(@view δ[1,:,:])/1e5)
+        ε2,hp,hm=dscale<=pscale ? (ε,prp,prm) : (P.HVP_STEP[]/dscale,nothing,nothing)
+        hp===nothing && (hp=first(_moved_tau_problem(ws,t,ε2,Xd,Bd,ud0,zd0,scales));
+                         hm=first(_moved_tau_problem(ws,t,-ε2,Xd,Bd,ud0,zd0,scales)))
+        heights(pr,s)=(P.evaluate!(pr,u.+s.*ud,c.+s.*@view(δ[1,:,:])); copy(pr.z))
+        zpd.=(heights(hp,ε2).-heights(hm,-ε2))./(2ε2)
     end
     # the outputs: the state at (X, u), on the mass axis log τ, and the gauge of the solution's heights
     for I in eachindex(X)
@@ -281,7 +356,7 @@ end
 # The transposes of `column_z_adjoint!` and `poisson_z_adjoint!`: the RK4 columns with their recorded substep counts,
 # the Lorentz force of B, the implicit-function tangent of the stationary region with the anchor mean held at the start's
 # (the constraint the polish restores; the adjoint's multiplier), the hydrostatic continuation above the cut, the state
-# and τ₅₀₀ (central differences in χ of the τ integration, a smooth map at its frozen top closure).
+# and τ₅₀₀ (the integration's tangent at the forward's top closures).
 
 """The tangent of `rk4_seg`'s u along (u0d, Xad, Xbd): returns (u, u̇)."""
 function rk4_seg_tangent(eos,za,Xa,zb,Xb,zs,ze,u0,u0d,n::Int,g,Xad,Xbd)
@@ -311,20 +386,58 @@ function hse_column_tangent!(ud,u,X,Xd,z,eos,o::HSEOpts,tape::RK4Tape)
     ud
 end
 
-"""τ₅₀₀ of the height grid from χ (vertical columns or inclined rays), as `height_state!` and `inclined_state!`."""
-function _height_tau(ws,chi)
-    o=ws.column; z=ws.axis; nk,ny,nx=size(chi); tau=zeros(nk,ny,nx); t=slant(ws.view)
+"""The tangent of τ₅₀₀ of the height grid (vertical columns or inclined rays, as `height_state!` and `inclined_state!`)
+at the recorded χ along χ̇, each column's or ray's top closure the forward's (`tau_column_jvp!`; the transpose of
+`height_tau_vjp!`)."""
+function _height_tau_tangent!(taud,ws,chi,chid)
+    o=ws.column; z=ws.axis; nk,ny,nx=size(chi); t=slant(ws.view)
     if t==(0.0,0.0)
-        for i in 1:nx,j in 1:ny
-            tau_column!(@view(tau[:,j,i]),@view(chi[:,j,i]),z;top=o.tau_top,H_max=o.H_max,mu=o.mu)
+        pool=scratch_pool!(ws,:height_tau_jvp,Vector{Float64},()->zeros(nk))
+        @cols i j nx ny begin
+            tc=take_scratch!(pool)                     # per chunk
+        end begin
+            @inbounds begin
+                m=tau_column!(tc,@view(chi[:,j,i]),z;top=o.tau_top,H_max=o.H_max,mu=o.mu)
+                tau_column_jvp!(@view(taud[:,j,i]),@view(chi[:,j,i]),@view(chid[:,j,i]),z,m;mu=o.mu)
+            end
         end
     else
-        inclined_tau!(tau,zeros(ny,nx),zeros(UInt8,ny,nx),ws.par,chi,z,ws.dx,ws.dy,ws.view.mu,t;top=o.tau_top,H_max=o.H_max)
+        ttm=zeros(UInt8,ny,nx)
+        inclined_tau!(similar(chi),zeros(ny,nx),ttm,ws.par,chi,z,ws.dx,ws.dy,ws.view.mu,t;top=o.tau_top,H_max=o.H_max)
+        inclined_tau_jvp!(taud,ws.par,chi,chid,z,ws.dx,ws.dy,ws.view.mu,t,ttm)
     end
-    tau
+    taud
 end
 
-function _height_tangent!(out,ws,t,Xd,Bd;cg_tol=1e-10,cg_maxit=1000)
+"""
+The ingredients of the layer scales' tangents of the recorded mhs-poisson-z solve (once per record): the medians H̄ of
+P/(ρ g) over its solved levels that `zprob` formed at the start, their order statistics' weights in each column
+(`gquantile_w`: the adjoint's) and the partials of P/(ρ g) in (ln T, ln P).
+"""
+function _z_scale_record(ws,R)
+    r=get(ws.cache,:record_scales,nothing); r===nothing || return r
+    t=ws.tape; par=ws.par; X=t.lnT[R,:,:]; u0=log.(t.res.Pgas_start[R,:,:]); n,ny,nx=size(X)
+    qq=similar(u0); QX=similar(u0); QY=similar(u0)
+    for idx in eachindex(u0)
+        lr,_,_=lnrho_dY(ws.eos,X[idx],u0[idx]); qq[idx]=1/(ws.g*exp(lr-u0[idx]))   # as `zprob`
+        _,_,_,rX,rY,_,_,_,_,_=state_d(ws.eos,X[idx],u0[idx]); QX[idx]=-qq[idx]*rX; QY[idx]=-qq[idx]*(rY-1)
+    end
+    W=zeros(n,ny,nx)
+    for k in 1:n; W[k,:,:].=reshape(PoissonZ.gquantile_w(par,vec(qq[k,:,:]),1.0),ny,nx); end
+    r=(H=PoissonTau.gmedians(par,qq),W=W,QX=QX,QY=QY)
+    ws.cache[:record_scales]=r
+end
+
+"""The recorded mhs-poisson-z solve's layer scales H̄ and their tangents Hd along the start's (ln T, ln P) tangent."""
+function _z_scales_tangent(ws,R,Xd,ud0)
+    r=_z_scale_record(ws,R); n,ny,nx=size(r.W); Hd=zeros(n)
+    for i in 1:nx,j in 1:ny,k in 1:n
+        kk=R[k]; Hd[k]+=r.W[k,j,i]*(r.QX[k,j,i]*Xd[kk,j,i]+r.QY[k,j,i]*ud0[kk,j,i])
+    end
+    (H=r.H,Hd=PoissonTau.gsum(ws.par,Hd))
+end
+
+function _height_tangent!(out,ws,t,Xd,Bd,on=:error;cg_tol=1e-10,cg_maxit=1000)
     res=t.res; X=t.lnT; z=ws.axis; par=ws.par; st=res.status; nk,ny,nx=size(X)
     oo=hse_opts(ws.column,ws.g); tapes=t.rec.rk4
     lnP0=log.(res.Pgas_start); ud0=zeros(size(X))
@@ -342,25 +455,30 @@ function _height_tangent!(out,ws,t,Xd,Bd;cg_tol=1e-10,cg_maxit=1000)
             o=ws.poisson; fixed=get(st.stats,"layer_scales_fixed",false)
             gmaxabs(a)=PoissonTau.gmax(par,maximum(abs,a;init=0.0))
             bscale=max(gmaxabs(t.Bx),gmaxabs(t.By),gmaxabs(t.Bz),1e-6)
-            pscale=max(gmaxabs(Xd),gmaxabs(ud0),Bd===nothing ? 0.0 : maximum(gmaxabs,Bd)/bscale)
-            mvB(s)=Bd===nothing ? (t.Bx,t.By,t.Bz) : (t.Bx.+s.*Bd[1],t.By.+s.*Bd[2],t.Bz.+s.*Bd[3])
-            function problem(s)                       # the stationary problem with ln T, B and the start moved by s
-                L=PoissonZ.lorentz(par,mvB(s)...,z,ws.dx,ws.dy)
+            pscale=max(gmaxabs(Xd),gmaxabs(ud0),_gmaxabs_B(par,Bd)/bscale)
+            scales=fixed ? nothing : _z_scales_tangent(ws,R,Xd,ud0)
+            L0=Bd===nothing ? PoissonZ.lorentz(par,t.Bx,t.By,t.Bz,z,ws.dx,ws.dy) : nothing    # B fixed: one Lorentz force
+            function problem(s)                       # the stationary problem with ln T, B, the start and the scales moved by s
+                L=Bd===nothing ? L0 : PoissonZ.lorentz(par,t.Bx.+s.*Bd[1],t.By.+s.*Bd[2],t.Bz.+s.*Bd[3],z,ws.dx,ws.dy)
                 PoissonZ.zprob(par,ws.eos,ws.g,X.+s.*Xd,L...,exp.(lnP0.+s.*ud0),z,ws.dx,ws.dy;zcut=o.z_cut_m,
-                    anchor_w=o.anchor_w,S=ws.fft,layer_scales=fixed ? st.stats["layer_scales"] : nothing)[1]
+                    anchor_w=o.anchor_w,S=ws.fft,layer_scales=fixed ? st.stats["layer_scales"] : (H=scales.H.+s.*scales.Hd,))[1]
             end
             uR=u[R,:,:]; G=similar(uR); Rx,Ry,Rz=similar(uR),similar(uR),zeros(n-1,ny,nx)
-            pr=problem(0.0); op=PoissonZ.newton_ops(pr,uR)
             m=zeros(size(uR))
             if pscale>0
                 ε=1e-7*max(gmaxabs(uR),1.0)/pscale    # the step of the adjoint's mixed term (relative to ln P's size)
                 PoissonZ.gradphi!(G,problem(ε),uR,Rx,Ry,Rz); m.=G
                 PoissonZ.gradphi!(G,problem(-ε),uR,Rx,Ry,Rz); m.=(m.-G)./(2ε)
             end
+            r=recorded_newton(ws); restore_newton!(r); op=r.op
             # the anchor mean is the start's: δu = y + β c, c·y = 0, with P H (y + β c) = −P m
             β=PoissonTau.gsum(par,sum(op.c.*@view(ud0[R,:,:])))/op.cc
             Hc=op.hv!(similar(uR),β.*op.c)
-            y=zeros(size(uR)); PoissonZ.pcg!(op.Hop!,op.Mop!,par,pr,y,op.proj!(.-(m.+Hc));tol=cg_tol,maxit=cg_maxit)
+            y=zeros(size(uR)); flag=Ref(:none)
+            its,rel=PoissonZ.pcg!(op.Hop!,op.Mop!,par,r.pr,y,op.proj!(.-(m.+Hc));tol=cg_tol,maxit=cg_maxit,flag=flag)
+            restore_newton!(r)
+            cg_accepted(flag[],rel) || _not_stationary(on,"tangent_embedded!($(ws.mode)): the implicit-function solve "*
+                "ended with $(flag[]) at relative residual $rel after $its iterations; its tangent would be wrong")
             ud[R,:,:].=y.+β.*op.c
         end
         # above the cut: u_k − u_{k+1} + Δz g (q_k + q_{k+1})/2 = 0, from u_kc up
@@ -379,13 +497,8 @@ function _height_tangent!(out,ws,t,Xd,Bd;cg_tol=1e-10,cg_maxit=1000)
         out.Pgas[I]=exp(u[I])*ud[I];out.rho[I]=exp(r)*(rx*Xd[I]+ry*ud[I])
         out.ne[I]=exp(n_)*(nx_*Xd[I]+ny_*ud[I]);out.chi500[I]=exp(cc)*(cx*Xd[I]+cy*ud[I])
     end
-    # τ₅₀₀ by central differences in χ (zero where τ is zero: the top with top = :zero)
-    chi=res.chi500; cd=out.chi500; sc=maximum(abs.(cd)./chi;init=0.0); sc=PoissonTau.gmax(par,sc)
-    if sc>0
-        ε=1e-6/sc
-        tp=_height_tau(ws,chi.*(1 .+ε.*cd./chi)); tm=_height_tau(ws,chi.*(1 .-ε.*cd./chi))
-        out.tau500.=(tp.-tm)./(2ε)
-        out.logtau500.=ifelse.(res.tau500.>0,out.tau500./(res.tau500.*log(10.0)),0.0)
-    end
+    # τ₅₀₀: the integration's tangent at the recorded top closures (zero where τ is zero: the top with top = :zero)
+    _height_tau_tangent!(out.tau500,ws,res.chi500,out.chi500)
+    out.logtau500.=ifelse.(res.tau500.>0,out.tau500./(res.tau500.*log(10.0)),0.0)
     out
 end

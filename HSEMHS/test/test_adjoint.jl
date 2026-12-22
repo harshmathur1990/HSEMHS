@@ -315,6 +315,19 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         H.free_embedded!(ws)
     end
 
+    # τ₅₀₀'s tangent at a frozen top closure is the transpose of its adjoint, for every closure (a column whose exponential
+    # tail holds, one where it falls back to the half cell, and top = :zero)
+    @testset "τ tangent: the transpose of its adjoint ($top, $(kind))" for top in (:exp_tail, :half_cell, :zero),
+            kind in (:tail, :flat)
+        z = collect(range(2.0e6, -2.0e5; length = 30)); r = MersenneTwister(5)
+        chi = kind === :tail ? 1e-9 .* exp.(-z ./ 1.5e5) : fill(1e-6, 30)     # flat: no exponential tail (χ₂ = χ₁)
+        τ = zeros(30); m = H.tau_column!(τ, chi, z; top = top, mu = 0.7)
+        cd = chi .* randn(r, 30); tb = randn(r, 30)
+        jv = H.tau_column_jvp!(zeros(30), chi, cd, z, m; mu = 0.7)
+        vj = H.tau_column_vjp!(zeros(30), tb, chi, z, m; mu = 0.7)
+        @test dot(tb, jv) ≈ dot(vj, cd) rtol = 1e-12
+    end
+
     # The alignment reference. With the median of each solve, a change of the median column moves every other column
     # by its own amount (the shift is the reference change times that column's scale height). With the reference fixed,
     # the other columns move only by the uniform gauge shift. The derivatives with it fixed pass the dot-product check.
@@ -387,6 +400,13 @@ const ADJ_CASES = Regex(get(ENV, "ADJ_CASES", ".*"))
         @test adj.status == :not_stationary
         @test H.adjoint_embedded!(ws, bar; on_not_stationary = :ignore).status == :not_stationary
         @test_throws H.InvalidInput H.adjoint_embedded!(ws, bar; on_not_stationary = :maybe)
+        # the tangent assesses the same recorded state (`recorded_decrement`, shared) and decides alike
+        dT = fill(0.01, size(ws.tape.lnT))
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT)
+        @test_logs (:warn,) match_mode=:any H.tangent_embedded!(ws, dT; on_not_stationary = :warn)
+        @test H.tangent_embedded!(ws, dT; on_not_stationary = :ignore) isa H.EquilibriumCotangent
+        @test_throws H.InvalidInput H.tangent_embedded!(ws, dT; on_not_stationary = :maybe)
+        @test H.recorded_decrement(ws) === H.recorded_decrement(ws) > 1e-6      # computed once per record
         H.free_embedded!(ws)
         inp = adjoint_inputs(:ltau)
         case = only(filter(c -> c.name == "mhs-poisson-ltau", adjoint_cases()))
