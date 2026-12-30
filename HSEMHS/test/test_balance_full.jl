@@ -1,5 +1,7 @@
-# balance_model = :full of mhs-poisson-ltau, -logm: the 3-vector balance on the faces, r̃_f = s_f (R̄x, R̄y, Rz/Δz_f) with
-# s_f = Δz_f of the start, Φ = Σ_f wf |r̃_f|². The JVP against central differences, the dot test and Aop! = JᵀWJ + ereg;
+# balance_model = :full of mhs-poisson-ltau, -logm: the 3-vector balance on the faces in Cartesian components,
+# r̃_f = s_f (R̄x − z̄x q, R̄y − z̄y q, q), q = Rz/Δz_f, with s_f = Δz_f of the start, Φ = Σ_f wf |r̃_f|². The horizontal
+# components against direct Cartesian differencing on tilted τ surfaces; the JVP against central differences, the dot
+# test and Aop! = JᵀWJ + ereg;
 # r̃_z = Rz at the start (the vertical part of Φ is legacy's); on a horizontally uniform cube without field the Fourier
 # preconditioner is exact and legacy and full solves reach the same ln P; a structured cube with field converges; the
 # column blocks are the exact diagonal blocks of the operator and reach the Fourier solves' solution; the limits of the
@@ -86,6 +88,43 @@
     # by the per-face factor s_f/Δz_f only, so both minimise to Rz = 0 (n1 − 1 rows for the n1 − 1 ln P of a column)
     lTu = repeat(fx.lnT[:, 1, 1], 1, ny, nx); B0 = zeros(size(lTu))
 
+    # tilted τ surfaces, B = 0: identical columns (T uniform, ln P on the levels uniform and off the vertical balance),
+    # each shifted in height by c(x) = A sin(2πx/L): ln P(x, z) = U(z − c(x)), so the Cartesian −∂_x ln P|_z = c' ∂_z U,
+    # while the τ-surface residual R_x = −W c' (no ∂_x ln P|_τ). The face r_x against ln P of the neighbour columns
+    # interpolated to the face height (direct Cartesian differencing)
+    @testset "Cartesian horizontal components on tilted τ surfaces ($(mass ? "mass" : "τ") axis)" for mass in (false, true)
+        lt = mass ? lm0 : fx.lt
+        lnP, z0, _ = PT.column_hse_tau(par, lt, lTu, B0, B0, B0, tab, g; mass = mass)
+        pr, c = PT.tp_setup(par, tab, g, lt, lTu, B0, B0, B0, z0, dx, dy; logtau_cut = mass ? -1.5 : -4.0, mass = mass,
+                            balance_model = :full)
+        kc, n1 = pr.kc, pr.n1
+        sk = (lt[kc+1:end] .- lt[kc]) ./ (lt[end] - lt[kc])
+        u = copy(lnP); @views u[kc+1:end, :, :] .+= 0.3 .* sin.(π .* sk)                # off the vertical balance
+        Lx = nx * dx; A = 0.02 * Lx / 2π                     # slopes up to 0.02: neighbours shifted within a face
+        c = c .+ [A * sin(2π * (i - 1) / nx) for j in 1:ny, i in 1:nx]
+        PT.evaluate!(pr, u, c); PT.tp_weights!(pr, g, dx); PT.face_scales!(pr)
+        @test PT.evaluate!(pr, u, c)[2] == 0
+        lin(zs, us, z) = (k = findfirst(m -> zs[m] >= z >= zs[m+1], 1:length(zs)-1);
+                          k === nothing ? NaN : us[k] + (us[k+1] - us[k]) * (z - zs[k]) / (zs[k+1] - zs[k]))
+        dn = 0.0; dnew = 0.0; dold = 0.0; dsl = 0.0; nf = 0
+        for i in 1:nx, j in (1, 5), f in 2:n1-2
+            k = kc + f - 1; zf = (pr.z[k, j, i] + pr.z[k+1, j, i]) / 2
+            ip = mod1(i + 1, nx); im = mod1(i - 1, nx)
+            direct = -(lin(pr.z[:, j, ip], u[:, j, ip], zf) - lin(pr.z[:, j, im], u[:, j, im], zf)) / 2dx
+            isfinite(direct) || continue                     # the face height is below a neighbour column's bottom
+            nf += 1
+            new = pr.Fx[f, j, i] / pr.sf[f, j, i]; old = (pr.Rx[f, j, i] + pr.Rx[f+1, j, i]) / 2
+            slope = -pr.zbx[f, j, i] * (u[k+1, j, i] - u[k, j, i]) / (pr.z[k, j, i] - pr.z[k+1, j, i])   # c' ∂_z U
+            dn += direct^2; dnew += (new - direct)^2; dold += (old - direct)^2; dsl += (new - slope)^2
+        end
+        enew = sqrt(dnew / dn); eold = sqrt(dold / dn); esl = sqrt(dsl / dn)
+        @info "Cartesian r_x on tilted τ surfaces vs direct differencing (relative rms)" mass faces = nf new = enew old = eold new_vs_slope = esl
+        @test maximum(abs, pr.Fy) <= 1e-12 * maximum(abs, pr.Fx)                    # no tilt along y
+        @test nf >= nx * (n1 - 3)                                                     # most faces compared
+        @test esl < 0.01                                                              # r_x = c' ∂_z U on the faces
+        @test enew < 0.05 && eold > 0.2 && eold > 8 * enew     # (τ axis: linear interpolation in z limits `new` to ~3 %)
+    end
+
     @testset "uniform cube: the Fourier preconditioner is exact (height_reference $hr)" for hr in (:cut, :tau1)
         pr, u, c = problem(:full; hr = hr, lT = lTu, B = (B0, B0, B0), noise = 0.0)
         @views u[pr.kc+1:end, :, :] .+= 0.02 .* reshape(sin.(1:nt-pr.kc), :, 1, 1)
@@ -171,7 +210,7 @@
             @test all(diff(vcat(r.Φ0, r.Φs)) .< 0)            # Φ decreases on every accepted step
             @test r.Φ < 0.1 * r.Φ0
         end
-        @test b.info.work.cg <= 3 * a.info.work.cg + 50       # the face preconditioner works about as well as legacy's
+        @test b.info.work.cg <= 4 * a.info.work.cg + 50       # the face preconditioner: CG within a few times legacy's
         mass || @test bb.info.work.cg < b.info.work.cg        # τ axis: the column blocks see the per-column s_f (mass axis: not)
         @test haskey(b.info.weights, :sf) && !haskey(a.info.weights, :sf)
     end

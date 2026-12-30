@@ -33,13 +33,17 @@
 #
 # Balance model (`balance_model`): :legacy is Φ above, Σ wc (Rx² + Ry²) on the levels + Σ wf Rz² on the faces. :full
 # collocates the 3-vector balance r = −∇ln P − ρg ẑ/P + L/P at the faces f (levels k, k+1 below the cut), one isotropic
-# metric per face: r_f = ((Rx_k + Rx_k+1)/2, (Ry_k + Ry_k+1)/2, Rz_f/Δz_f), Δz_f = z_k − z_k+1 (Rz_f/Δz_f = −∂_z ln P − W
-# at the face; the vertical residual is not averaged onto levels, so a vertical zig-zag of ln P stays penalised),
-# made dimensionless with s_f = Δz_f of the start (frozen with the weights, `face_scales!`): r̃_f = s_f r_f, so that
+# metric per face, in Cartesian components: r_z,f = q_f = Rz_f/Δz_f, Δz_f = z_k − z_k+1 > 0 (= −∂_z ln P − W at the face;
+# the vertical residual is not averaged onto levels, so a vertical zig-zag of ln P stays penalised), and
+# r_x,f = R̄x_f − z̄x_f q_f (y alike; R̄x, z̄x the means of Rx and ∂_x z|_τ of the two levels): R_x is −∂_x ln P|_τ
+# − W ∂_x z|_τ + L_x/P, and with ∂_x ln P|_z = ∂_x ln P|_τ − ∂_z ln P ∂_x z|_τ the Cartesian −∂_x ln P|_z + L_x/P is
+# R_x + (∂_z ln P + W) ∂_x z|_τ = R_x − r_z ∂_x z|_τ (R_x alone is that only where the vertical balance holds). Made
+# dimensionless with s_f = Δz_f of the start (frozen with the weights, `face_scales!`): r̃_f = s_f r_f, so that
 # r̃_z = Rz at the start, and Φ = Σ_f wf |r̃_f|² (wf the legacy face weight). Every model is r̃ = A_f G̃_f + C_f M̃_f with
 # per-face maps fixed by the (fixed) field; :full is A = C = I, i.e. r̃ itself (Fx, Fy, Fz). The Jacobian is the legacy
-# one averaged onto the faces, plus δ(1/Δz_f) from the δz the legacy JVP builds; the Fourier preconditioner is the
-# layer-median A + |k|² B of these face rows; the column blocks (`colblocks!`) are the exact diagonal blocks of J̃ᵀWJ̃,
+# one averaged onto the faces, plus δ(1/Δz_f) from the δz the legacy JVP builds and the z̄ terms (δz̄ = the mean of
+# ∂_xδz); the Fourier preconditioner is the layer-median A + |k|² B of these face rows (−z̄ δr̃_z as a weight 1 + |z̄|²
+# on the vertical row: `setprec!`); the column blocks (`colblocks!`) are the exact diagonal blocks of J̃ᵀWJ̃,
 # per-column s_f and s_f/Δz_f included (:block, :hybrid, :switch; and the stop qualification). On the 64² crop of a
 # Bifrost τ cube neither beats the Fourier one in Gauss–Newton steps or time (the outer steps, not CG, limit there).
 # Vertical columns only (no slant), no polish.
@@ -374,6 +378,7 @@ mutable struct TP
     sf::Array{Float64,3}                            # :full, per face (n1, ny, nx; row n1 unused): s_f = Δz_f of the start
     Fx::Array{Float64,3}; Fy::Array{Float64,3}; Fz::Array{Float64,3}   # :full: r̃_f per face
     fr::Array{Float64,3}; fq::Array{Float64,3}      # :full: s_f/Δz_f and Rz_f/Δz_f per face (the δΔz terms)
+    zbx::Array{Float64,3}; zby::Array{Float64,3}    # :full: z̄x_f, z̄y_f (∂z/∂x|_τ, ∂z/∂y|_τ of the face's two levels, mean)
 end
 
 """Named scratch array of size `dims` (allocated on first use and reused; contents undefined on entry). Each kernel uses
@@ -555,20 +560,27 @@ function evaluate!(pr::TP, u, c)
     return phi(pr), 0
 end
 
-""":full: r̃_f = s_f (R̄x_f, R̄y_f, Rz_f/Δz_f) at the evaluated state (R̄ the mean of the face's two levels), and the
-coefficients of the δΔz_f terms of its Jacobian, s_f/Δz_f and Rz_f/Δz_f."""
+"""
+:full: r̃_f = s_f (R̄x_f − z̄x_f q_f, R̄y_f − z̄y_f q_f, q_f), q_f = Rz_f/Δz_f, at the evaluated state (R̄, z̄ the means of
+the face's two levels; z̄x = ∂z/∂x|_τ of `evaluate!`), the Cartesian components of r (module header), and the
+coefficients of its Jacobian: s_f/Δz_f, q_f and z̄x_f, z̄y_f.
+"""
 function face_residuals!(pr::TP)
     n1, kc = pr.n1, pr.kc
+    zx = buf(pr, :ev_zx, n1, pr.ny, pr.nx); zy = buf(pr, :ev_zy, n1, pr.ny, pr.nx)     # ∂z/∂x|_τ, ∂z/∂y|_τ (levels)
     @cols i j pr.nx pr.ny begin
         @inbounds begin
             for f in 1:n1-1
                 k = kc + f - 1; s = pr.sf[f, j, i]; d = pr.z[k, j, i] - pr.z[k+1, j, i]
-                pr.Fx[f, j, i] = 0.5 * s * (pr.Rx[f, j, i] + pr.Rx[f+1, j, i])
-                pr.Fy[f, j, i] = 0.5 * s * (pr.Ry[f, j, i] + pr.Ry[f+1, j, i])
                 pr.fr[f, j, i] = s / d; pr.fq[f, j, i] = pr.Rz[f, j, i] / d
-                pr.Fz[f, j, i] = pr.fr[f, j, i] * pr.Rz[f, j, i]
+                fz = pr.fr[f, j, i] * pr.Rz[f, j, i]; pr.Fz[f, j, i] = fz
+                bx = 0.5 * (zx[f, j, i] + zx[f+1, j, i]); by = 0.5 * (zy[f, j, i] + zy[f+1, j, i])
+                pr.zbx[f, j, i] = bx; pr.zby[f, j, i] = by
+                pr.Fx[f, j, i] = 0.5 * s * (pr.Rx[f, j, i] + pr.Rx[f+1, j, i]) - bx * fz
+                pr.Fy[f, j, i] = 0.5 * s * (pr.Ry[f, j, i] + pr.Ry[f+1, j, i]) - by * fz
             end
             pr.Fx[n1, j, i] = pr.Fy[n1, j, i] = pr.Fz[n1, j, i] = pr.fr[n1, j, i] = pr.fq[n1, j, i] = 0.0
+            pr.zbx[n1, j, i] = pr.zby[n1, j, i] = 0.0
         end
     end
     return pr
@@ -652,7 +664,8 @@ bound: Φ ≤ this floor is taken to mean the residuals are at the precision of 
 tuned; cancellation inside W and the Lorentz force is not estimated; the floor depends on the grid (1/dx) and on the
 height gauge (|z| as stored: a translation of all heights moves it, as it moves the rounding of the differences of z).
 It is used only for a start at the floor and a step without decrease from the floor, never to accept a stalled run.
-:full: the same magnitudes on the faces, s_f (s̄x, s̄y) (means of the two levels) and s_f/Δz_f s_z, with the face weights.
+:full: the same magnitudes on the faces, s_f (s̄x, s̄y) (means of the two levels) + |z̄| s_f/Δz_f s_z and s_f/Δz_f s_z,
+with the face weights.
 Global.
 """
 function phi_floor(pr::TP, u)
@@ -698,7 +711,8 @@ function phi_floor_full(pr::TP, u)
             k = node(pr, f); sf = pr.sf[f, j, i]
             sz = abs(u[k, j, i]) + abs(u[k+1, j, i]) +
                  pr.dl[k] / 2 * (abs(pr.W[f, j, i] * pr.a[f, j, i]) + abs(pr.W[f+1, j, i] * pr.a[f+1, j, i]))
-            acc += pr.wf[f] * ε^2 * (sf^2 * (hx^2 + hy^2) + (pr.fr[f, j, i] * sz)^2)
+            fz = pr.fr[f, j, i] * sz                         # the Cartesian terms z̄ q of the horizontal components
+            acc += pr.wf[f] * ε^2 * ((sf * hx + abs(pr.zbx[f, j, i]) * fz)^2 + (sf * hy + abs(pr.zby[f, j, i]) * fz)^2 + fz^2)
         end
         s[j, i] = acc
     end
@@ -805,8 +819,9 @@ function vertical_weights(pr::TP, rx0, ry0, rz)
     return rx, ry
 end
 
-"""out = Jᵀ (rx, ry, rz); `zq` (per face, or nothing): adds the cotangent of the term −zq_f rz_f δΔz_f (:full)."""
-function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing)
+"""out = Jᵀ (rx, ry, rz); `zq` (per face, or nothing): adds the cotangent of the term −zq_f rz_f δΔz_f (:full); `cX`, `cY`
+(per level, or nothing): cotangents of ∂_xδz, ∂_yδz added (:full)."""
+function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothing)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; mr = href(pr)
     rx, ry = vertical(pr) ? vertical_weights(pr, rx0, ry0, rz) : (rx0, ry0)   # one assignment: no boxed captures
     a = scratch(pr, 8); b = scratch(pr, 9); t = scratch(pr, 10); gX = scratch(pr, 11); gY = scratch(pr, 12); gζ = scratch(pr, 13)
@@ -821,6 +836,7 @@ function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing)
             gζ[m, j, i] = (pr.px[m, j, i] * X + pr.py[m, j, i] * Y + pr.zζ[m, j, i] * sm) / pr.zden[m, j, i]
             gX[m, j, i] = pr.pXx[m, j, i] * X + pr.pXy[m, j, i] * Y + pr.zX[m, j, i] * sm
             gY[m, j, i] = pr.pYx[m, j, i] * X + pr.pYy[m, j, i] * Y + pr.zY[m, j, i] * sm
+            cX === nothing || (gX[m, j, i] += cX[m, j, i]; gY[m, j, i] += cY[m, j, i])
         end
     end
     sddx!(a, gX, pr.dx, par); tmap!(-, t, t, a); sddy!(a, gY, pr.dy); tmap!(-, t, t, a)     # Dᵀ = −D
@@ -874,18 +890,20 @@ function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing)
 end
 
 """
-:full: (fx, fy, fz) = J v of r̃ per face (row n1 zero): the legacy JVP averaged onto the faces, δr̃_h = s_f (δR_h,k +
-δR_h,k+1)/2, and δr̃_z = (s_f/Δz_f) (δRz_f − (Rz_f/Δz_f) δΔz_f) with δΔz_f from the legacy JVP's δz (scratch 5).
+:full: (fx, fy, fz) = J v of r̃ per face (row n1 zero): δr̃_z = (s_f/Δz_f) (δRz_f − q_f δΔz_f) with δΔz_f from the legacy
+JVP's δz (scratch 5), δr̃_x = s_f (δRx_k + δRx_k+1)/2 − r̃_z δz̄x_f − z̄x_f δr̃_z with δz̄x_f the mean of its ∂_xδz
+(scratch 6; y: scratch 7).
 """
 function Jfull!(pr::TP, fx, fy, fz, v)
     Jop!(pr, fx, fy, fz, v)
-    n1 = pr.n1; dz = scratch(pr, 5)
+    n1 = pr.n1; dz = scratch(pr, 5); X = scratch(pr, 6); Y = scratch(pr, 7)
     @cols i j pr.nx pr.ny begin
         @inbounds begin
             for f in 1:n1-1                                    # in place: row f+1 is read before it is overwritten
-                s = 0.5 * pr.sf[f, j, i]
-                fx[f, j, i] = s * (fx[f, j, i] + fx[f+1, j, i]); fy[f, j, i] = s * (fy[f, j, i] + fy[f+1, j, i])
-                fz[f, j, i] = pr.fr[f, j, i] * (fz[f, j, i] - pr.fq[f, j, i] * (dz[f, j, i] - dz[f+1, j, i]))
+                s = 0.5 * pr.sf[f, j, i]; Fz = pr.Fz[f, j, i]
+                dfz = pr.fr[f, j, i] * (fz[f, j, i] - pr.fq[f, j, i] * (dz[f, j, i] - dz[f+1, j, i])); fz[f, j, i] = dfz
+                fx[f, j, i] = s * (fx[f, j, i] + fx[f+1, j, i]) - 0.5 * Fz * (X[f, j, i] + X[f+1, j, i]) - pr.zbx[f, j, i] * dfz
+                fy[f, j, i] = s * (fy[f, j, i] + fy[f+1, j, i]) - 0.5 * Fz * (Y[f, j, i] + Y[f+1, j, i]) - pr.zby[f, j, i] * dfz
             end
             fx[n1, j, i] = fy[n1, j, i] = fz[n1, j, i] = 0.0
         end
@@ -893,21 +911,25 @@ function Jfull!(pr::TP, fx, fy, fz, v)
     return fx, fy, fz
 end
 
-""":full: out = Jᵀ (gx, gy, gz) of r̃ per face (row n1 ignored), through the legacy JᵀJ with level cotangents."""
+""":full: out = Jᵀ (gx, gy, gz) of r̃ per face (row n1 ignored), through the legacy JᵀJ with level cotangents (and those
+of ∂_xδz, ∂_yδz from the z̄ terms)."""
 function JTfull!(pr::TP, out, gx, gy, gz)
     n1, ny, nx = pr.n1, pr.ny, pr.nx
     rx = buf(pr, :jtf_rx, n1, ny, nx); ry = buf(pr, :jtf_ry, n1, ny, nx); rz = buf(pr, :jtf_rz, n1, ny, nx)
+    cX = buf(pr, :jtf_cx, n1, ny, nx); cY = buf(pr, :jtf_cy, n1, ny, nx)
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1
                 a = m < n1 ? 0.5 * pr.sf[m, j, i] : 0.0; b = m > 1 ? 0.5 * pr.sf[m-1, j, i] : 0.0
                 rx[m, j, i] = (m < n1 ? a * gx[m, j, i] : 0.0) + (m > 1 ? b * gx[m-1, j, i] : 0.0)
                 ry[m, j, i] = (m < n1 ? a * gy[m, j, i] : 0.0) + (m > 1 ? b * gy[m-1, j, i] : 0.0)
-                rz[m, j, i] = m < n1 ? pr.fr[m, j, i] * gz[m, j, i] : 0.0
+                rz[m, j, i] = m < n1 ? pr.fr[m, j, i] * (gz[m, j, i] - pr.zbx[m, j, i] * gx[m, j, i] - pr.zby[m, j, i] * gy[m, j, i]) : 0.0
+                cX[m, j, i] = -0.5 * ((m < n1 ? pr.Fz[m, j, i] * gx[m, j, i] : 0.0) + (m > 1 ? pr.Fz[m-1, j, i] * gx[m-1, j, i] : 0.0))
+                cY[m, j, i] = -0.5 * ((m < n1 ? pr.Fz[m, j, i] * gy[m, j, i] : 0.0) + (m > 1 ? pr.Fz[m-1, j, i] * gy[m-1, j, i] : 0.0))
             end
         end
     end
-    return JTop!(pr, out, rx, ry, rz, pr.fq)
+    return JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY)
 end
 
 """J v of the balance model's residual rows (legacy: Jop!; :full: Jfull!)."""
@@ -970,8 +992,11 @@ horizontal mode, diagonalised (M⁻¹ = Qᵀ diag(1/(1 + s²λ)) Q); :block, the
 :hybrid, both added, the Fourier part on the modes |k| ≤ klow only (the large scales, which block Jacobi cannot
 propagate and which barely show in the residual: HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D3c). With Marquardt damping
 (mlm > 0) the Fourier part adds mlm × the layer medians of diag(JᵀWJ) unless `pr.fdamp` is false. :full: the same
-layer-median rows on the faces, horizontal Ā Gh (Ā_f = s̄_f (e_f + e_f+1)/2) and vertical ρ̄ (Gz − q̄ (S_f − S_f+1)) (ρ̄,
-q̄, s̄ the layer medians of s_f/Δz_f, Rz_f/Δz_f and s_f), all weighted by wf."""
+layer-median rows on the faces, horizontal s̄_f ((Gh_f + Gh_f+1)/2 − q̄_f (S_f + S_f+1)/2) and vertical ρ̄ (Gz − q̄ (S_f −
+S_f+1)) (ρ̄, q̄, s̄ the layer medians of s_f/Δz_f, Rz_f/Δz_f and s_f), all weighted by wf. The Cartesian −z̄ δr̃_z of the
+horizontal rows only through its square: the vertical row weighted by 1 + the layer median of |z̄|² (the cross terms
+with the horizontal rows change sign with z̄ across a layer; on the 11×12 τ fixture this cuts CG by 8–19 %, the q̄
+term changes it by ≤ 2 % but makes the preconditioner exact on a horizontally uniform cube)."""
 function setprec!(pr::TP)
     pr.prec == :fourier || colblocks!(pr)
     pr.prec == :block && return pr
@@ -997,13 +1022,14 @@ function setprec!(pr::TP)
     d = pr.fdamp && pr.mlm > 0 ? pr.ereg .+ pr.mlm .* gmedians(par, pr.dlm) : pr.ereg   # the damping of Aop!, layer medians
     if full(pr)                                                # the face rows (δΔz_f = (S_f − S_f+1) δ)
         ρ = gmedians(par, pr.fr); q = gmedians(par, pr.fq); sb = gmedians(par, pr.sf)
-        Av = zeros(n1 - 1, n1)
+        Hf = zeros(n1 - 1, n1)                                 # s̄ (Ḡh − q̄ S̄): the Cartesian −r̃_z δz̄ with r̃_z = s q
         for f in 1:n1-1
-            Av[f, f] = Av[f, f+1] = sb[f] / 2
+            for l in 1:n1; Hf[f, l] = sb[f] / 2 * (Gh[f, l] + Gh[f+1, l] - q[f] * (S[f, l] + S[f+1, l])); end
             for l in 1:n1; Gz[f, l] = ρ[f] * (Gz[f, l] - q[f] * (S[f, l] - S[f+1, l])); end
         end
-        A = Gz' * Diagonal(pr.wf) * Gz + Diagonal(d)
-        B = (Av * Gh)' * Diagonal(pr.wf) * (Av * Gh)
+        kz = 1 .+ gmedians(par, pr.zbx .^ 2 .+ pr.zby .^ 2)[1:n1-1]   # −z̄ δr̃_z: its square on the vertical row
+        A = Gz' * Diagonal(pr.wf .* kz) * Gz + Diagonal(d)
+        B = Hf' * Diagonal(pr.wf) * Hf
     else
         A = Gz' * Diagonal(pr.wf) * Gz + Diagonal(d)
         B = Gh' * Diagonal(pr.wc) * Gh
@@ -1057,8 +1083,9 @@ differences (no self term), those of its four horizontal neighbours: ∂_x of ln
 Y = ∂_yδz in the Lorentz terms and, in the vertical balance, R̄_h. Needs NX, ny ≥ 3 (distinct neighbours; tp_setup
 falls back to :fourier). The field-dependent terms that stall the Fourier preconditioner (the slant, B gradients) are exact here.
 :full: the same level rows, mapped onto the faces of their column R as Jfull! does (r̃_h = s_f,R (R_h,f + R_h,f+1)/2;
-r̃_z = (s_f/Δz_f)_R (Rz_f − (Rz_f/Δz_f) δΔz_f), the δΔz term in P's own rows only), every component weighted by wf:
-the exact diagonal blocks of J̃ᵀWJ̃ + ereg, the per-column s_f and s_f/Δz_f the layer-median Fourier rows lose.
+r̃_z = (s_f/Δz_f)_R (Rz_f − (Rz_f/Δz_f) δΔz_f), the δΔz term in P's own rows only; the Cartesian −z̄_R δr̃_z, and
+−r̃_z,R δz̄ in the neighbours' rows), every component weighted by wf: the exact diagonal blocks of J̃ᵀWJ̃ + ereg, the
+per-column s_f, s_f/Δz_f and z̄ the layer-median Fourier rows lose.
 """
 function colblocks!(pr::TP)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
@@ -1067,6 +1094,7 @@ function colblocks!(pr::TP)
     vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = full(pr)
     Wh = xhalo(par, pr.W); Xxh = xhalo(par, pr.pXx); Xyh = xhalo(par, pr.pXy); zXh = xhalo(par, pr.zX); vdh = xhalo(par, pr.vd)
     sfh = fu ? xhalo(par, pr.sf) : Wh; frh = fu ? xhalo(par, pr.fr) : Wh       # :full: face scales of the x neighbours
+    Fzh = fu ? xhalo(par, pr.Fz) : Wh; zbxh = fu ? xhalo(par, pr.zbx) : Wh; zbyh = fu ? xhalo(par, pr.zby) : Wh
     hf = [pr.dl[node(pr, f)] / 2 for f in 1:n1-1]
     wh = fu ? vcat(pr.wf, 0.0) : pr.wc                          # weights of the horizontal rows (:full: faces, row n1 zero)
     nfail = Threads.Atomic{Int}(0)
@@ -1075,6 +1103,7 @@ function colblocks!(pr::TP)
         Jx = zeros(n1, n1); Jy = zeros(n1, n1); Jz = zeros(n1, n1 - 1); T = zeros(n1, n1)   # rows stored as columns
         cW = zeros(n1); c1 = zeros(n1); c2 = zeros(n1); cT = zeros(n1); cV = zeros(n1)        # neighbour coefficients
         cS = zeros(n1); cR = zeros(n1)                                                        # :full: s_f, s_f/Δz_f of R
+        cF = zeros(n1); cZx = zeros(n1); cZy = zeros(n1)                                      # :full: r̃_z, z̄x, z̄y of R
         Bc = zeros(n1, n1)                                                                    # the block before chol_shift!
     end begin
         @inbounds begin
@@ -1111,12 +1140,12 @@ function colblocks!(pr::TP)
                     end
                 end
             end
-            if fu                                               # onto the faces, with the δΔz_f term of r̃_z
-                for f in 1:n1-1
-                    s = 0.5 * pr.sf[f, j, i]; r = pr.fr[f, j, i]; q = pr.fq[f, j, i]
+            if fu                                               # onto the faces, with the δΔz_f term of r̃_z and the
+                for f in 1:n1-1                                 # Cartesian −z̄ δr̃_z (δz̄ has no term in P's own column)
+                    s = 0.5 * pr.sf[f, j, i]; r = pr.fr[f, j, i]; q = pr.fq[f, j, i]; bx = pr.zbx[f, j, i]; by = pr.zby[f, j, i]
                     for l in 1:n1
-                        Jx[l, f] = s * (Jx[l, f] + Jx[l, f+1]); Jy[l, f] = s * (Jy[l, f] + Jy[l, f+1])
                         Jz[l, f] = r * (Jz[l, f] - q * (Zm[l, f] - Zm[l, f+1]))
+                        Jx[l, f] = s * (Jx[l, f] + Jx[l, f+1]) - bx * Jz[l, f]; Jy[l, f] = s * (Jy[l, f] + Jy[l, f+1]) - by * Jz[l, f]
                     end
                 end
                 for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
@@ -1131,11 +1160,13 @@ function colblocks!(pr::TP)
                         if 1 <= ii <= nx
                             cW[m] = pr.W[m, j, ii]; c1[m] = pr.pXx[m, j, ii]; c2[m] = pr.pXy[m, j, ii]
                             cT[m] = pr.zX[m, j, ii]; cV[m] = pr.vd[m, j, ii]
-                            fu && (cS[m] = pr.sf[m, j, ii]; cR[m] = pr.fr[m, j, ii])
+                            fu && (cS[m] = pr.sf[m, j, ii]; cR[m] = pr.fr[m, j, ii]; cF[m] = pr.Fz[m, j, ii];
+                                   cZx[m] = pr.zbx[m, j, ii]; cZy[m] = pr.zby[m, j, ii])
                         else
                             h = ii > nx ? 2 : 1
                             cW[m] = Wh[h][m, j]; c1[m] = Xxh[h][m, j]; c2[m] = Xyh[h][m, j]; cT[m] = zXh[h][m, j]; cV[m] = vdh[h][m, j]
-                            fu && (cS[m] = sfh[h][m, j]; cR[m] = frh[h][m, j])
+                            fu && (cS[m] = sfh[h][m, j]; cR[m] = frh[h][m, j]; cF[m] = Fzh[h][m, j];
+                                   cZx[m] = zbxh[h][m, j]; cZy[m] = zbyh[h][m, j])
                         end
                     end
                     Ja, Jb = Jx, Jy                             # Ja: the component whose derivative is along the step
@@ -1144,10 +1175,12 @@ function colblocks!(pr::TP)
                     for m in 1:n1
                         cW[m] = pr.W[m, jj, i]; c1[m] = pr.pYy[m, jj, i]; c2[m] = pr.pYx[m, jj, i]
                         cT[m] = pr.zY[m, jj, i]; cV[m] = pr.vd[m, jj, i]
-                        fu && (cS[m] = pr.sf[m, jj, i]; cR[m] = pr.fr[m, jj, i])
+                        fu && (cS[m] = pr.sf[m, jj, i]; cR[m] = pr.fr[m, jj, i]; cF[m] = pr.Fz[m, jj, i];
+                               cZx[m] = pr.zbx[m, jj, i]; cZy[m] = pr.zby[m, jj, i])
                     end
                     Ja, Jb = Jy, Jx
                 end
+                ds = s
                 for m in 1:n1
                     ca = s * (c1[m] - cW[m]); cb = s * c2[m]; ct = s * cT[m]
                     for l in 1:n1; Ja[l, m] = ca * Zm[l, m]; Jb[l, m] = cb * Zm[l, m]; T[l, m] = ct * Zm[l, m]; end
@@ -1159,11 +1192,14 @@ function colblocks!(pr::TP)
                         Jz[l, f] = hf[f] * (T[l, f] + T[l, f+1]) - vd * (tx * (Jx[l, f] + Jx[l, f+1]) + ty * (Jy[l, f] + Jy[l, f+1]))
                     end
                 end
-                if fu                                           # R's faces (its δΔz does not involve P)
-                    for f in 1:n1-1
-                        s = 0.5 * cS[f]; r = cR[f]
+                if fu                                           # R's faces (its δΔz does not involve P); the Cartesian
+                    for f in 1:n1-1                             # terms −r̃_z δz̄ (δz̄ along the step: ds Zm) and −z̄ δr̃_z
+                        sh = 0.5 * cS[f]; r = cR[f]; cf = 0.5 * ds * cF[f]
                         for l in 1:n1
-                            Jx[l, f] = s * (Jx[l, f] + Jx[l, f+1]); Jy[l, f] = s * (Jy[l, f] + Jy[l, f+1]); Jz[l, f] *= r
+                            Jz[l, f] *= r
+                            Jx[l, f] = sh * (Jx[l, f] + Jx[l, f+1]) - cZx[f] * Jz[l, f]
+                            Jy[l, f] = sh * (Jy[l, f] + Jy[l, f+1]) - cZy[f] * Jz[l, f]
+                            Ja[l, f] -= cf * (Zm[l, f] + Zm[l, f+1])
                         end
                     end
                     for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
@@ -1331,7 +1367,7 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
             Float64(mu), Float64(slant[1]), Float64(slant[2]), balance == :vertical, Z(), Z(),
             prec, zeros(0, 0, 0, 0), wk, zeros(0, 0, 0), 0.0, true, mass, Array{Float64,3}[],
             Dict{Symbol,Array{Float64,3}}(), kc, balance_model, (balance_model == :full ? ones(n1, ny, nx) : zeros(0, 0, 0)),
-            F(), F(), F(), F(), F())
+            F(), F(), F(), F(), F(), F(), F())
     return pr, c
 end
 
