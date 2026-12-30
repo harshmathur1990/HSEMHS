@@ -627,18 +627,32 @@ follow from (T, nₑ) through the EOS at every level, with no hydrostatic integr
 `res.ne` is then exactly the given nₑ; on the τ grid the heights are ∫ μ dτ/χ₅₀₀, gauged as usual.
 `start` (mhs-poisson-ltau, -logm): `:column_hse` (default) starts the solved region from the column HSE; `:previous` from the
 last valid solution of this workspace, corrected by the change of the column HSE (warm start for inversion loops,
-HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none. `status.stats["start"]` records which was used.
+HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none; `:given` from
+`start_state` = (lnP = ln P, z = heights [m]) on the slab, (vertical, y, x), e.g. an earlier output of the same cube
+(`[poisson] start_file`): ln P on every level (so the fixed cut pressure is the given one) and the heights above and at
+the cut (slot 1: z at the cut or at the τ = 1 level, `height_reference`; the heights below follow from ln P). The column
+HSE still runs (stats, the next warm start); weights are formed at the given start as at any other. Forward only: not
+with `record = true` (the adjoint and tangent differentiate the column-HSE start). `status.stats["start"]` records which was used.
 """
 function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx = nothing, By = nothing, Bz = nothing;
-                         start::Symbol = :column_hse, lnne = nothing, record::Bool = false)
+                         start::Symbol = :column_hse, start_state = nothing, lnne = nothing, record::Bool = false)
     t0 = time()
     end_record!(ws)                                                   # any solve ends the previous record
     par = ws.par; b = par.block; shp = (length(ws.axis), b.ny, b.nx)
     colt = ws.mode in (:column_hse_ltau, :column_hse_logm)
     needB = lnne === nothing && (poisson_mode(ws.mode) || (colt && ws.column.align == "ptot"))
     inputs = agree(par.comm, "solve_embedded!($(ws.mode)) input") do
-        start in (:column_hse, :previous) || invalid("start must be :column_hse or :previous, got :$start")
+        start in (:column_hse, :previous, :given) || invalid("start must be :column_hse, :previous or :given, got :$start")
         start == :column_hse || gn_mode(ws.mode) || invalid("start = :$start applies to mhs-poisson-ltau and -logm only")
+        (start == :given) == (start_state !== nothing) || invalid("start = :given goes with start_state = (lnP, z), and only with it")
+        if start == :given
+            record && invalid("start = :given is forward only: no record = true (the adjoint and tangent differentiate the column-HSE start)")
+            for nm in (:lnP, :z)
+                a = getproperty(start_state, nm)
+                size(a) == shp || invalid("start_state.$nm has size $(size(a)); this rank's slab is $shp (vertical, y, x)")
+                all(isfinite, a) || invalid("start_state.$nm has non-finite values")
+            end
+        end
         size(lnT) == shp || invalid("lnT has size $(size(lnT)); this rank's slab is $shp (vertical, y, x)")
         all(isfinite, lnT) || invalid("lnT has non-finite values")
         if lnne !== nothing
@@ -683,7 +697,8 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
         res.Pgas_start .= res.Pgas
         kc = cut_levels(ws.poisson, ws.axis, ws.view.mu)[1]
         col = (res.lnP[kc:end, :, :], res.z[kc, :, :])                 # this column HSE, for the next warm start
-        st.valid && poisson_ltau!(ws, lT, bx, by, bz, st; warm = start == :previous ? ws.warm : nothing, rec = rec)
+        st.valid && poisson_ltau!(ws, lT, bx, by, bz, st; warm = start == :previous ? ws.warm : nothing, rec = rec,
+                                  given = start_state)
     end
     st.valid && check_fields!(ws, st)
     if gn_mode(ws.mode) && st.valid                                   # an invalid solve keeps the earlier warm start
@@ -947,18 +962,20 @@ function column_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; rec = nothing)
 end
 
 """Gauss–Newton solve on the τ or mass grid from the column-HSE start in ws.res (or a warm start on top of it: `warm` =
-(ln P on levels k_c…, cut heights) of a previous solution and of its column HSE, PoissonTau.warm_start!); gauged
-afterwards (mean z(τ = 1) = 0)."""
-function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing)
+(ln P on levels k_c…, cut heights) of a previous solution and of its column HSE, PoissonTau.warm_start!; or the
+`given` start (lnP, z), in place of the column HSE); gauged afterwards (mean z(τ = 1) = 0)."""
+function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing, given = nothing)
     par = ws.par; res = ws.res; o = ws.poisson; lt = ws.axis
     u0 = copy(res.lnP); z0 = res.z
-    if warm !== nothing
+    if given !== nothing                                               # ln P on every level, the heights at and above the cut
+        u0 .= given.lnP; z0 = copy(given.z)
+    elseif warm !== nothing
         z0 = copy(res.z)
         PoissonTau.warm_start!(u0, z0, cut_levels(o, lt, ws.view.mu)[1], warm...)
     end
     rec === nothing || (rec.u_start .= u0; rec.z_start .= z0; rec.z_column .= res.z)   # the state solve_tau starts from
     us = copy(u0); zs = copy(z0)                                       # solve_tau updates its start ln P in place
-    st.stats["start"] = warm === nothing ? "column_hse" : "previous"
+    st.stats["start"] = given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
     u, z, Φ0, Φ, steps, kc, info = PoissonTau.solve_tau(par, ws.eos, ws.g, lt, lT, bx, by, bz, u0, z0,
                                                         ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), max_steps = o.max_steps,
                                                         rtol = o.rtol, n_consec = o.n_consec, cg_maxit = o.cg_maxit,

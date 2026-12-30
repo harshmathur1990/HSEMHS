@@ -132,7 +132,7 @@ const CONFIG_SCHEMA = [
         "aniso_p" => 0.62,
         "aniso_eps" => 0.0,
         "height_reference" => "cut",   # ltau/logm: cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
-        "start_file" => "",            # ltau/logm: start state from a file (not implemented yet)
+        "start_file" => "",            # ltau/logm: start from an earlier output of the same cube (ln P on every level incl. the cut, heights)
     ],
     "tau_grid" => [                  # column-hse-ltau, mhs-poisson-ltau and the logm modes
         "align" => "ptot",             # ptot: P + B²/2μ₀ equal at one height; none: z = 0 at log10 τ (logm: log10 m) = 0 per column

@@ -115,7 +115,7 @@ to `mhs-poisson-z`.
 | `height_reference` | `"cut"` | τ, m | Level whose height is the unknown of each column: `cut`, or `tau1`, the level nearest log₁₀ τ = 0 (log₁₀ m = 1.5 on the mass axis; the cut when that level is above it). The same objective and minimum by another solver path (heights may differ by a column shift in the Nyquist mode, which the centred differences of Φ do not see); not with the adjoint or tangent. |
 | `balance_model` | `"legacy"` | τ, m | Force balance of the residual. Only `legacy` is implemented; `full`, `suppressed` and `anisotropic` are reserved. |
 | `aniso_beta_star`, `aniso_p`, `aniso_eps` | `0.135`, `0.62`, `0.0` | τ, m | Parameters of the `anisotropic` balance (reserved). |
-| `start_file` | `""` | τ, m | Start state from a file (reserved; not implemented yet). |
+| `start_file` | `""` | τ, m | Start the solve from an earlier output of these modes for the same cube (same axis to 10⁻⁹, x, y and view; the path as given, like `input.file`), e.g. to rerun with another `logtau_cut` from a converged solution: ln P on every level from the file, so the fixed pressure at the (new) cut is the file's, and the heights at and above the cut from its `z_m` (those below follow from ln P). T and B come from the input as usual; the weights of Φ are formed at this start. Not with the adjoint or tangent (forward only). |
 
 The faster settings used for the benchmarks are `lm = "gain"`, `forcing = "ew"`, `precond = "switch"`.
 

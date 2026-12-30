@@ -46,7 +46,6 @@ function tau_setup(cfg, tag, mode::Symbol)
                                 lnp_bound = P.lnp_bound, cut_dlnp = P.cut_dlnp, balance_model = Symbol(P.balance_model),
                                 aniso_beta_star = P.aniso_beta_star, aniso_p = P.aniso_p, aniso_eps = P.aniso_eps,
                                 height_reference = Symbol(P.height_reference))
-    gn === nothing || isempty(P.start_file) || invalid("poisson start_file is not implemented yet")
     poisson = mass && gn !== nothing ? PoissonMassOptions(gn) : gn
     logm0(s) = MPI.Comm_rank(MPI.COMM_WORLD) == 0 && (println(@sprintf("[%7.1fs] %s: %s", time() - t0, tag, s)); flush(stdout))
     vw = config_view(cfg)
@@ -68,6 +67,37 @@ function tau_setup(cfg, tag, mode::Symbol)
     logm(hdf5_io_line(io, io_why))
     return (; ws, par, logm, mass, lt, x, y, T, Bx, By, Bz, dx, dy, g, tab, t0, path, table_file = eos_table_path(cfg), view = vw, io,
             field_frame = frame)
+end
+
+"""
+`[poisson] start_file`: this rank's slab of ln Pgas and z_m from an earlier output of the τ (mass) modes, the start
+state of the solve (`solve_embedded!(...; start = :given)`). The file must have the run's axis (to 1e-9), x and y
+coordinates and view; its T is only compared (logged). The path is taken as given, like input.file.
+"""
+function read_start_file(s, path)
+    isfile(path) || invalid("poisson start_file $path does not exist")
+    grp = s.mass ? "mass_grid" : "tau_grid"; axn = s.mass ? "log10m" : "logtau500"; ir = owned_x(s.par)
+    h5open(path, "r") do f
+        for nm in ("$grp/$axn", "$grp/Pgas", "$grp/z_m", "$grp/T", "coords/x_m", "coords/y_m")
+            haskey(f, nm) || invalid("poisson start_file $path has no dataset /$nm (an output of $(s.mass ? "the logm" : "the ltau") modes)")
+        end
+        ax = Float64.(read(f["$grp/$axn"])); x = Float64.(read(f["coords/x_m"])); y = Float64.(read(f["coords/y_m"]))
+        length(ax) == length(s.lt) && maximum(abs, ax .- s.lt) <= 1e-9 ||
+            invalid("poisson start_file $path: its $axn axis ($(length(ax)) levels, $(ax[1]) … $(ax[end])) is not the run's " *
+                    "($(length(s.lt)) levels, $(s.lt[1]) … $(s.lt[end]))")
+        same(a, b) = length(a) == length(b) && maximum(abs, a .- b) <= 1e-6 * max(abs(b[2] - b[1]), 1.0)   # [m]
+        same(x, s.x) && same(y, s.y) ||
+            invalid("poisson start_file $path: its x, y ($(length(x)) × $(length(y))) are not the run's ($(length(s.x)) × $(length(s.y)))")
+        a = attrs_dict(f)
+        for (k, v) in view_attrs(s.view)                   # the τ (m) axis is along the line of sight of the view
+            haskey(a, k) || continue
+            (v isa Real ? abs(a[k] - v) <= 1e-9 : a[k] == v) || invalid("poisson start_file $path has $k = $(a[k]); the run has $v")
+        end
+        rz(nm) = permutedims(Float64.(f["$grp/$nm"][ir, :, :]), (3, 2, 1))   # Julia (x, y, τ) on file
+        lnP = log.(rz("Pgas")); z = rz("z_m")
+        dT = gmax(s.par, maximum(abs, log.(rz("T")) .- log.(s.T)))
+        return (lnP = lnP, z = z), dT
+    end
 end
 
 """log10 τ500 (`mass`: log10 m [kg m⁻²]), x and y [m] of a τ-grid or column-mass input (`PoissonTau.read_tau_input`)."""
@@ -184,8 +214,14 @@ function run_mhs_poisson_ltau(cfg::Config)
         out = check_output(s.par, cfg)
         G = cfg.tau_grid; P = cfg.poisson
         BLAS.set_num_threads(min(32, Threads.nthreads()))   # standalone driver only (the embedded API leaves BLAS alone)
+        given = nothing
+        if !isempty(P.start_file)
+            given, dT = read_start_file(s, P.start_file)
+            s.logm(@sprintf("start from %s: cut pressure taken from the file (ln P on every level, heights at and above the cut); max |ln T_file − ln T_input| %.3e",
+                            P.start_file, dT))
+        end
         res = try
-            solve_embedded!(s.ws, log.(s.T), s.Bx, s.By, s.Bz)
+            solve_embedded!(s.ws, log.(s.T), s.Bx, s.By, s.Bz; start = given === nothing ? :column_hse : :given, start_state = given)
         finally
             BLAS.set_num_threads(1)
         end
