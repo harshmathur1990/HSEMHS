@@ -99,7 +99,8 @@ Base.@kwdef struct PoissonTauOptions
     lnp_bound::Float64 = 0.0          # > 0: every solved ln P kept within ± this of the start (diagnostic box; 0 = none)
     cut_dlnp::Float64 = 0.0           # added to ln P of the start on the cut level and below (boundary-pressure sensitivity)
     polish::Int = 0                   # Newton steps (exact Hessian) after the solve, to the stationary point the adjoint differentiates
-    balance_model::Symbol = :legacy   # :legacy | :full | :suppressed | :anisotropic (:legacy and :full implemented)
+    balance_model::Symbol = :legacy   # :legacy | :full | :suppressed | :anisotropic
+    suppress_beta_star::Float64 = 0.5 # suppressed balance: β*
     aniso_beta_star::Float64 = 0.135  # anisotropic balance: β*, p, ε
     aniso_p::Float64 = 0.62
     aniso_eps::Float64 = 0.0
@@ -232,7 +233,7 @@ end
 option_errors(o::PoissonMassOptions, lm::AbstractVector, mu = 1.0; kw...) =
     option_errors(o.opts, lm, mu; cutname = "logm_cut", axname = "log10 m_LOS", kw...)
 
-"""`slanted`: the view is the inclined geometry with μ < 1 (`slant` ≠ (0, 0)), which balance_model = :full refuses."""
+"""`slanted`: the view is the inclined geometry with μ < 1 (`slant` ≠ (0, 0)), which the face balance models refuse."""
 function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutname = "logtau_cut", axname = "log10 τ_LOS",
                        slanted::Bool = false)
     e = solver_errors(String[], o)
@@ -261,12 +262,13 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, o.damping != :marquardt || o.precond in (:block, :hybrid), "poisson damping = :marquardt needs precond :block or :hybrid")
     push_if!(e, o.balance_model in (:legacy, :full, :suppressed, :anisotropic),
              "poisson balance_model must be :legacy, :full, :suppressed or :anisotropic, got :$(o.balance_model)")
-    push_if!(e, !(o.balance_model in (:suppressed, :anisotropic)), "poisson balance_model = $(o.balance_model) is not implemented yet")
-    if o.balance_model == :full                                    # first version of the face balance
-        push_if!(e, !slanted, "poisson balance_model = :full is not implemented for the inclined geometry with mu < 1 (plane_parallel is)")
-        push_if!(e, o.polish == 0, "poisson balance_model = :full is not implemented with polish > 0")
-        push_if!(e, o.horiz_weight == 1, "poisson balance_model = :full is not implemented with horiz_weight ≠ 1")
+    if o.balance_model in (:full, :suppressed, :anisotropic)      # first version of the face balance models
+        b = o.balance_model
+        push_if!(e, !slanted, "poisson balance_model = :$b is not implemented for the inclined geometry with mu < 1 (plane_parallel is)")
+        push_if!(e, o.polish == 0, "poisson balance_model = :$b is not implemented with polish > 0")
+        push_if!(e, o.horiz_weight == 1, "poisson balance_model = :$b is not implemented with horiz_weight ≠ 1")
     end
+    push_if!(e, isfinite(o.suppress_beta_star) && o.suppress_beta_star > 0, "poisson suppress_beta_star must be finite and > 0")
     push_if!(e, isfinite(o.aniso_beta_star) && o.aniso_beta_star > 0, "poisson aniso_beta_star must be finite and > 0")
     push_if!(e, isfinite(o.aniso_p) && o.aniso_p > 0, "poisson aniso_p must be finite and > 0")
     push_if!(e, isfinite(o.aniso_eps) && o.aniso_eps >= 0, "poisson aniso_eps must be finite and ≥ 0")
@@ -997,7 +999,9 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         qual_maxit = o.qual_maxit, horiz_weight = o.horiz_weight,
                                                         lnp_bound = o.lnp_bound, cut_dlnp = o.cut_dlnp,
                                                         mass = mass_mode(ws.mode), layer_scales = ws.layer_scales,
-                                                        height_reference = o.height_reference, balance_model = o.balance_model)
+                                                        height_reference = o.height_reference, balance_model = o.balance_model,
+                                                        suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
+                                                        aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

@@ -127,7 +127,8 @@ const CONFIG_SCHEMA = [
         "horiz_weight" => 1.0,         # ltau/logm: factor on the horizontal weights of Φ (sensitivity tests; E unchanged)
         "lnp_bound" => 0.0,            # ltau/logm: > 0 keeps every solved ln P within ± this of the start (diagnostic)
         "cut_dlnp" => 0.0,             # ltau/logm: added to the start ln P on the cut level and below (diagnostic)
-        "balance_model" => "legacy",   # ltau/logm: legacy | full | suppressed | anisotropic (legacy and full implemented)
+        "balance_model" => "legacy",   # ltau/logm: legacy | full | suppressed | anisotropic
+        "suppress_beta_star" => 0.5,   # ltau/logm: suppressed balance β* (Lorentz force × (β/β*)² below it)
         "aniso_beta_star" => 0.135,    # ltau/logm: anisotropic balance parameters (β*, p, ε)
         "aniso_p" => 0.62,
         "aniso_eps" => 0.0,
@@ -273,7 +274,7 @@ load_config(path::AbstractString) = parse_config(read(path, String); path = path
 
 """Keys added after configs were hashed: part of the hash only when set to a non-default value."""
 const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp",
-                                                "balance_model", "aniso_beta_star", "aniso_p", "aniso_eps", "height_reference", "start_file"]),
+                                                "balance_model", "suppress_beta_star", "aniso_beta_star", "aniso_p", "aniso_eps", "height_reference", "start_file"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
 
 """SHA-256 of the canonical parsed config, excluding keys irrelevant to restart identity."""

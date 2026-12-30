@@ -251,16 +251,13 @@
         end
         @test isempty(H.option_errors(full(precond = :block, damping = :marquardt), lt))
         for (o, kw, msg) in ((full(polish = 3), (;), "polish"), (full(horiz_weight = 2.0), (;), "horiz_weight"),
-                             (full(), (slanted = true,), "inclined geometry"),
-                             (H.PoissonTauOptions(balance_model = :suppressed), (;), "not implemented yet"),
-                             (H.PoissonTauOptions(balance_model = :anisotropic), (;), "not implemented yet"))
+                             (full(), (slanted = true,), "inclined geometry"))
             @test any(occursin(msg, e) for e in H.option_errors(o, lt, 0.6; kw...))
         end
         mk(o, v) = H.prepare_embedded(comm, :mhs_poisson_ltau; axis = lt, x = fx.x, y = fx.y, eos = tab, g = g,
                                       column = H.ColumnTauOptions(align = "ptot"), poisson = o, view = v)
         @test_throws H.InvalidInput mk(full(), H.ViewOptions(mu = 0.6, azimuth_deg = 30.0, geometry = :inclined))
         @test_throws H.InvalidInput mk(full(polish = 3), H.ViewOptions())
-        @test_throws H.InvalidInput mk(H.PoissonTauOptions(balance_model = :anisotropic), H.ViewOptions())
         lnP, z0, _ = PT.column_hse_tau(par, lt, fx.lnT, fx.Bx, fx.By, fx.Bz, tab, g)
         @test_throws H.InvalidInput PT.solve_tau(par, tab, g, lt, fx.lnT, fx.Bx, fx.By, fx.Bz, copy(lnP), copy(z0), dx, dy;
                                                  balance_model = :full, slant = (0.3, 0.1))
@@ -282,10 +279,10 @@
             PT.setprec!(pr)
             for _ in 1:2
                 PT.Aop!(pr, o, v); PT.Minv!(pr, o, v); PT.Jbal!(pr, jx, jy, jz, v); PT.evaluate!(pr, u, c)
-                PT.full(pr) && PT.JTfull!(pr, o, jx, jy, jz)
+                PT.faces(pr) && PT.JTfull!(pr, o, jx, jy, jz)
             end
             (A = @allocated(PT.Aop!(pr, o, v)), M = @allocated(PT.Minv!(pr, o, v)), J = @allocated(PT.Jbal!(pr, jx, jy, jz, v)),
-             JT = PT.full(pr) ? @allocated(PT.JTfull!(pr, o, jx, jy, jz)) : @allocated(PT.JTop!(pr, o, jx, jy, jz)),
+             JT = PT.faces(pr) ? @allocated(PT.JTfull!(pr, o, jx, jy, jz)) : @allocated(PT.JTop!(pr, o, jx, jy, jz)),
              E = @allocated(PT.evaluate!(pr, u, c)))
         end
         pl = problem(:legacy); l = allocs(pl...); f = allocs(problem(:full)...)

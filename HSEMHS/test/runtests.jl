@@ -47,6 +47,7 @@ include("test_logm.jl")
 include("test_height_reference.jl")
 include("test_start_file.jl")
 include("test_balance_full.jl")
+include("test_balance_models.jl")
 include("test_adjoint.jl")
 
 # multi-rank tests: the same checks on 2, 4 and 6 ranks

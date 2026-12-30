@@ -47,6 +47,18 @@
 # per-column s_f and s_f/Δz_f included (:block, :hybrid, :switch; and the stop qualification). On the 64² crop of a
 # Bifrost τ cube neither beats the Fourier one in Gauss–Newton steps or time (the outer steps, not CG, limit there).
 # Vertical columns only (no slant), no polish.
+#
+# The weighted models (`withM`) split r = G + M at the faces, G = −∇ln P − ρg ẑ/P and M = L/P, M̃_f = s_f (e^−u L)‾_f
+# (mean of the two levels) and G̃ = r̃ − M̃, with data frozen at the start with s_f (`face_fields!`, returned with the
+# weights): b_f = B̄/|B̄| (B̄ the face mean of B; ẑ where B̄ = 0) and β_f = 2μ₀ P̄/(B²)‾. :suppressed (Borrero et al. 2021,
+# A&A 647, A190, Eq. 7) is r = G + f(β) M, f = (β/β*)² for β ≤ β* (`suppress_beta_star`), 1 above: rows r̃ − (1 − f) M̃.
+# :anisotropic has the rows b·r̃ and w P⊥r̃ (P⊥ = I − bbᵀ), w = β^p/√(β^2p + β*^2p) (`aniso_p`, `aniso_beta_star`), and
+# with ε = `aniso_eps` > 0 (hybrid) also ε √(1 − w²) P⊥G̃. Each is a constant linear map of (r̃, M̃) per face
+# (`model_maps!`: b, α, c, e, rows p = b·v, α P⊥v, e P⊥(r̃ − M̃) with v = r̃ + c M̃), so Φ = Σ wf |rows|² has the
+# Gauss–Newton metric K_f = [A C]ᵀ[A C] (`model_grad`) on (δr̃, δM̃): δr̃ as for :full, δM̃ from δ(eL) = e δL − eL δu with
+# the Lorentz coefficients of `evaluate!` (`Jm!`). The column blocks include K and δM̃ exactly; the Fourier rows weight
+# those of r̃ by the layer medians of K's diagonal (`model_diag`). b·L = 0 on the levels; at the faces b_f·M_f ≠ 0
+# (means of two levels).
 module PoissonTau
 
 using MPI, FFTW, LinearAlgebra, Printf, HDF5
@@ -379,6 +391,11 @@ mutable struct TP
     Fx::Array{Float64,3}; Fy::Array{Float64,3}; Fz::Array{Float64,3}   # :full: r̃_f per face
     fr::Array{Float64,3}; fq::Array{Float64,3}      # :full: s_f/Δz_f and Rz_f/Δz_f per face (the δΔz terms)
     zbx::Array{Float64,3}; zby::Array{Float64,3}    # :full: z̄x_f, z̄y_f (∂z/∂x|_τ, ∂z/∂y|_τ of the face's two levels, mean)
+    mk::Vector{Array{Float64,3}}                    # withM, per level: e L_ζ, e L_X, e L_Y (x, y, z each; δ(eL) = e δL − eL δu), e L
+    Mx::Array{Float64,3}; My::Array{Float64,3}; Mz::Array{Float64,3}   # withM: M̃_f = s_f (e L)‾_f per face
+    bfx::Array{Float64,3}; bfy::Array{Float64,3}; bfz::Array{Float64,3}; beta::Array{Float64,3}   # withM, fixed: b_f, β_f
+    mal::Array{Float64,3}; mcc::Array{Float64,3}; mee::Array{Float64,3}   # withM: the face maps α_f, c_f, e_f (`model_maps!`)
+    mpar::NTuple{4,Float64}                         # suppress_beta_star, aniso_p, aniso_beta_star, aniso_eps
 end
 
 """Named scratch array of size `dims` (allocated on first use and reused; contents undefined on entry). Each kernel uses
@@ -403,9 +420,12 @@ function scratch(pr::TP, s::Int)
     return pr.tmp[s]
 end
 
+const BALANCE_MODELS = (:legacy, :full, :suppressed, :anisotropic)
+
 inclined(pr::TP) = pr.tx != 0 || pr.ty != 0
 vertical(pr::TP) = pr.vert && inclined(pr)
-full(pr::TP) = pr.bal == :full
+faces(pr::TP) = pr.bal != :legacy                  # a face model (:full, :suppressed, :anisotropic)
+withM(pr::TP) = pr.bal in (:suppressed, :anisotropic)   # a face model that weights G and M differently
 
 node(pr, m) = pr.kc + m - 1
 """Node of the reference level whose height is unknown slot 1 (1: the cut level)."""
@@ -498,7 +518,7 @@ function evaluate!(pr::TP, u, c)
     end
     nbad = gcount(pr.par, bad[]); nbad > 0 && return Inf, nbad
     Bxz, Byz, Bzz, zxf, zyf = lorentz_tau!(pr)
-    tx = pr.tx; ty = pr.ty; sl = inclined(pr)
+    tx = pr.tx; ty = pr.ty; sl = inclined(pr); mm = withM(pr); mk = pr.mk
     @cols i j nx ny begin
         @inbounds for m in 1:n1
             k = node(pr, m); e = exp(-u[k, j, i]); bx = pr.Bx[k, j, i]; by = pr.By[k, j, i]; bz = pr.Bz[k, j, i]
@@ -522,6 +542,12 @@ function evaluate!(pr::TP, u, c)
             ea = e * pr.a[m, j, i]
             pr.zζ[m, j, i] = ea * nζ; pr.zX[m, j, i] = ea * nX; pr.zY[m, j, i] = ea * nY
             pr.zden[m, j, i] = k < nt ? pr.z[k-1, j, i] - pr.z[k+1, j, i] : pr.z[nt-1, j, i] - pr.z[nt, j, i]
+            if mm                                                  # M = eL: the pure Lorentz coefficients and e L
+                for a in 1:3
+                    mk[a][m, j, i] = e * Lζ[a]; mk[3+a][m, j, i] = e * LX[a]; mk[6+a][m, j, i] = e * LY[a]
+                end
+                mk[10][m, j, i] = e * pr.Lx[k, j, i]; mk[11][m, j, i] = e * pr.Ly[k, j, i]; mk[12][m, j, i] = e * pr.Lz[k, j, i]
+            end
         end
     end
     un = levels!(buf(pr, :ev_un, n1, ny, nx), u, kc:nt); zn = levels!(buf(pr, :ev_zn, n1, ny, nx), pr.z, kc:nt)
@@ -556,7 +582,7 @@ function evaluate!(pr::TP, u, c)
             end
         end
     end
-    full(pr) && face_residuals!(pr)
+    faces(pr) && face_residuals!(pr)
     return phi(pr), 0
 end
 
@@ -566,7 +592,7 @@ the face's two levels; z̄x = ∂z/∂x|_τ of `evaluate!`), the Cartesian compo
 coefficients of its Jacobian: s_f/Δz_f, q_f and z̄x_f, z̄y_f.
 """
 function face_residuals!(pr::TP)
-    n1, kc = pr.n1, pr.kc
+    n1, kc = pr.n1, pr.kc; mm = withM(pr); mk = pr.mk
     zx = buf(pr, :ev_zx, n1, pr.ny, pr.nx); zy = buf(pr, :ev_zy, n1, pr.ny, pr.nx)     # ∂z/∂x|_τ, ∂z/∂y|_τ (levels)
     @cols i j pr.nx pr.ny begin
         @inbounds begin
@@ -578,12 +604,111 @@ function face_residuals!(pr::TP)
                 pr.zbx[f, j, i] = bx; pr.zby[f, j, i] = by
                 pr.Fx[f, j, i] = 0.5 * s * (pr.Rx[f, j, i] + pr.Rx[f+1, j, i]) - bx * fz
                 pr.Fy[f, j, i] = 0.5 * s * (pr.Ry[f, j, i] + pr.Ry[f+1, j, i]) - by * fz
+                if mm
+                    pr.Mx[f, j, i] = 0.5 * s * (mk[10][f, j, i] + mk[10][f+1, j, i])
+                    pr.My[f, j, i] = 0.5 * s * (mk[11][f, j, i] + mk[11][f+1, j, i])
+                    pr.Mz[f, j, i] = 0.5 * s * (mk[12][f, j, i] + mk[12][f+1, j, i])
+                end
             end
             pr.Fx[n1, j, i] = pr.Fy[n1, j, i] = pr.Fz[n1, j, i] = pr.fr[n1, j, i] = pr.fq[n1, j, i] = 0.0
             pr.zbx[n1, j, i] = pr.zby[n1, j, i] = 0.0
+            mm && (pr.Mx[n1, j, i] = pr.My[n1, j, i] = pr.Mz[n1, j, i] = 0.0)
         end
     end
     return pr
+end
+
+"""
+withM: freeze the field data of each face at the evaluated state (the start, with s_f): b_f = B̄/|B̄| (B̄ the mean of B at
+the two levels) and β_f = 2μ₀ P̄/(B²)‾ (the means of P and |B|² of the two levels); b = ẑ and β = Inf where |B̄| ≤ 1e-30 T.
+Then the face maps (`model_maps!`).
+"""
+function face_fields!(pr::TP, u)
+    n1, kc = pr.n1, pr.kc; Bx, By, Bz = pr.Bx, pr.By, pr.Bz
+    @cols i j pr.nx pr.ny begin
+        @inbounds begin
+            for f in 1:n1-1
+                k = kc + f - 1
+                bx = 0.5 * (Bx[k, j, i] + Bx[k+1, j, i]); by = 0.5 * (By[k, j, i] + By[k+1, j, i]); bz = 0.5 * (Bz[k, j, i] + Bz[k+1, j, i])
+                b2 = 0.5 * (Bx[k, j, i]^2 + By[k, j, i]^2 + Bz[k, j, i]^2 + Bx[k+1, j, i]^2 + By[k+1, j, i]^2 + Bz[k+1, j, i]^2)
+                nb = sqrt(bx^2 + by^2 + bz^2)
+                if nb > 1e-30
+                    pr.bfx[f, j, i] = bx / nb; pr.bfy[f, j, i] = by / nb; pr.bfz[f, j, i] = bz / nb
+                    pr.beta[f, j, i] = MU0 * (exp(u[k, j, i]) + exp(u[k+1, j, i])) / b2
+                else
+                    pr.bfx[f, j, i] = pr.bfy[f, j, i] = 0.0; pr.bfz[f, j, i] = 1.0; pr.beta[f, j, i] = Inf
+                end
+            end
+            pr.bfx[n1, j, i] = pr.bfy[n1, j, i] = 0.0; pr.bfz[n1, j, i] = 1.0; pr.beta[n1, j, i] = Inf
+        end
+    end
+    return model_maps!(pr)
+end
+
+"""
+withM: the per-face maps of the model rows from β_f and the parameters (constant data of Φ). Rows of a face, with
+v = r̃ + c M̃, p = b·v, v⊥ = v − p b, d = P⊥(r̃ − M̃) = P⊥G̃: :suppressed (α = 1, e = 0), the three rows v with
+c = −(1 − f(β)), f = (β/β*)² for β ≤ β*, 1 above (Borrero et al. 2021, A&A 647, A190, Eq. 7: r = G + f M); :anisotropic
+(c = 0), p, α v⊥ and e d with α = w = β^p/√(β^2p + β*^2p) = 1/√(1 + (β*/β)^2p) and e = ε √(1 − w²).
+"""
+function model_maps!(pr::TP)
+    sβ, p, aβ, ε = pr.mpar; sup = pr.bal == :suppressed
+    @cols i j pr.nx pr.ny begin
+        @inbounds for f in 1:pr.n1
+            β = pr.beta[f, j, i]
+            if sup
+                fb = β <= sβ ? (β / sβ)^2 : 1.0
+                pr.mal[f, j, i] = 1.0; pr.mcc[f, j, i] = -(1 - fb); pr.mee[f, j, i] = 0.0
+            else
+                r = (aβ / β)^(2p)                                  # w² = 1/(1 + r), 1 − w² = r/(1 + r)
+                pr.mal[f, j, i] = isinf(r) ? 0.0 : 1 / sqrt(1 + r); pr.mcc[f, j, i] = 0.0
+                pr.mee[f, j, i] = ε > 0 ? ε * sqrt(isinf(r) ? 1.0 : r / (1 + r)) : 0.0
+            end
+        end
+    end
+    return pr
+end
+
+"""Φ of one face per unit weight from (r̃, M̃) and its maps (`model_maps!`): |v|² (:suppressed) or p² + α²|v⊥|² + e²|d|²."""
+@inline function model_sq(pr::TP, f, j, i)
+    @inbounds begin
+        rx = pr.Fx[f, j, i]; ry = pr.Fy[f, j, i]; rz = pr.Fz[f, j, i]; mx = pr.Mx[f, j, i]; my = pr.My[f, j, i]; mz = pr.Mz[f, j, i]
+        c = pr.mcc[f, j, i]; vx = rx + c * mx; vy = ry + c * my; vz = rz + c * mz
+        pr.bal == :suppressed && return vx^2 + vy^2 + vz^2
+        bx = pr.bfx[f, j, i]; by = pr.bfy[f, j, i]; bz = pr.bfz[f, j, i]; α = pr.mal[f, j, i]; e = pr.mee[f, j, i]
+        p = bx * vx + by * vy + bz * vz
+        gx = rx - mx; gy = ry - my; gz = rz - mz; q = bx * gx + by * gy + bz * gz
+        return p^2 + α^2 * ((vx - p * bx)^2 + (vy - p * by)^2 + (vz - p * bz)^2) +
+               e^2 * ((gx - q * bx)^2 + (gy - q * by)^2 + (gz - q * bz)^2)
+    end
+end
+
+"""
+K (r, M) of one face, K = [A C]ᵀ[A C] the Gram of its model rows (b, α, c, e as in `model_maps!`): with v = r + c M,
+h = (b·v) b + α² P⊥v and d = e² P⊥(r − M), returns (h + d, c h − d) as six numbers. Σ wf (δr, δM)·K (δr, δM) is the
+Gauss–Newton metric of the rows, and K (r̃, M̃) their gradient.
+"""
+@inline function model_grad(bx, by, bz, α, c, e, rx, ry, rz, mx, my, mz)
+    vx = rx + c * mx; vy = ry + c * my; vz = rz + c * mz; p = bx * vx + by * vy + bz * vz; a2 = α^2
+    hx = p * bx + a2 * (vx - p * bx); hy = p * by + a2 * (vy - p * by); hz = p * bz + a2 * (vz - p * bz)
+    gx = rx - mx; gy = ry - my; gz = rz - mz; q = bx * gx + by * gy + bz * gz; e2 = e^2
+    dx = e2 * (gx - q * bx); dy = e2 * (gy - q * by); dz = e2 * (gz - q * bz)
+    return hx + dx, hy + dy, hz + dz, c * hx - dx, c * hy - dy, c * hz - dz
+end
+@inline model_grad(pr::TP, f, j, i, rx, ry, rz, mx, my, mz) =
+    @inbounds model_grad(pr.bfx[f, j, i], pr.bfy[f, j, i], pr.bfz[f, j, i], pr.mal[f, j, i], pr.mcc[f, j, i], pr.mee[f, j, i],
+                         rx, ry, rz, mx, my, mz)
+
+"""The model rows of one face at the evaluated state (tests, diagnostics): :full r̃ (3), :suppressed v (3),
+:anisotropic (p, α v⊥, e d) (7)."""
+function model_rows(pr::TP, f, j, i)
+    rx = pr.Fx[f, j, i]; ry = pr.Fy[f, j, i]; rz = pr.Fz[f, j, i]
+    pr.bal == :full && return [rx, ry, rz]
+    mx = pr.Mx[f, j, i]; my = pr.My[f, j, i]; mz = pr.Mz[f, j, i]; c = pr.mcc[f, j, i]
+    v = [rx + c * mx, ry + c * my, rz + c * mz]
+    pr.bal == :suppressed && return v
+    b = [pr.bfx[f, j, i], pr.bfy[f, j, i], pr.bfz[f, j, i]]; p = b' * v; G = [rx - mx, ry - my, rz - mz]
+    return vcat(p, pr.mal[f, j, i] .* (v .- p .* b), pr.mee[f, j, i] .* (G .- (b' * G) .* b))
 end
 
 """:full: freeze s_f = Δz_f of the evaluated state (the start) and form r̃ with it."""
@@ -599,10 +724,10 @@ function face_scales!(pr::TP)
 end
 
 """Horizontal (Σ wc (Rx² + Ry²)) and vertical (Σ wf Rz²) parts of Φ at the evaluated state, and the part of the vertical
-one on the first `nface` faces below the cut (where a start's pressure jump at the cut shows), global. :full: Σ wf (F̃x² +
-F̃y²) and Σ wf F̃z² on the faces."""
+one on the first `nface` faces below the cut (where a start's pressure jump at the cut shows), global. Face models:
+Σ wf (F̃x² + F̃y²) and Σ wf F̃z² on the faces (of r̃; for :suppressed and :anisotropic not a split of their Φ)."""
 function phi_parts(pr::TP; nface = 3)
-    h = 0.0; v = 0.0; vt = 0.0; fu = full(pr)
+    h = 0.0; v = 0.0; vt = 0.0; fu = faces(pr)
     @inbounds for i in 1:pr.nx, j in 1:pr.ny
         for m in 1:pr.n1
             fu && m == pr.n1 && break
@@ -669,7 +794,7 @@ with the face weights.
 Global.
 """
 function phi_floor(pr::TP, u)
-    full(pr) && return phi_floor_full(pr, u)
+    faces(pr) && return phi_floor_full(pr, u)
     ε = ROUNDOFF_K * eps(Float64); tx = abs(pr.tx); ty = abs(pr.ty); vt = vertical(pr)
     s = zeros(pr.ny, pr.nx)
     @cols i j pr.nx pr.ny begin
@@ -720,7 +845,7 @@ function phi_floor_full(pr::TP, u)
 end
 
 function phi(pr::TP)
-    full(pr) && return phi_full(pr)
+    faces(pr) && return phi_full(pr)
     s = zeros(pr.ny, pr.nx)
     @cols i j pr.nx pr.ny begin
         acc = 0.0
@@ -737,13 +862,13 @@ function phi(pr::TP)
     return gsum(pr.par, sum(s))
 end
 
-""":full: Σ_f wf |r̃_f|²."""
+""":full: Σ_f wf |r̃_f|²; withM: Σ_f wf |rows_f|² (`model_sq`)."""
 function phi_full(pr::TP)
-    s = zeros(pr.ny, pr.nx)
+    s = zeros(pr.ny, pr.nx); mm = withM(pr)
     @cols i j pr.nx pr.ny begin
         acc = 0.0
         @inbounds for f in 1:pr.n1-1
-            acc += pr.wf[f] * (pr.Fx[f, j, i]^2 + pr.Fy[f, j, i]^2 + pr.Fz[f, j, i]^2)
+            acc += pr.wf[f] * (mm ? model_sq(pr, f, j, i) : pr.Fx[f, j, i]^2 + pr.Fy[f, j, i]^2 + pr.Fz[f, j, i]^2)
         end
         s[j, i] = acc
     end
@@ -820,8 +945,9 @@ function vertical_weights(pr::TP, rx0, ry0, rz)
 end
 
 """out = Jᵀ (rx, ry, rz); `zq` (per face, or nothing): adds the cotangent of the term −zq_f rz_f δΔz_f (:full); `cX`, `cY`
-(per level, or nothing): cotangents of ∂_xδz, ∂_yδz added (:full)."""
-function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothing)
+(per level, or nothing): cotangents of ∂_xδz, ∂_yδz added (:full); `cζ`, `cu` (per level, or nothing): those of ζ and
+of δ ln P on the level (withM: M = eL)."""
+function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothing, cζ = nothing, cu = nothing)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; mr = href(pr)
     rx, ry = vertical(pr) ? vertical_weights(pr, rx0, ry0, rz) : (rx0, ry0)   # one assignment: no boxed captures
     a = scratch(pr, 8); b = scratch(pr, 9); t = scratch(pr, 10); gX = scratch(pr, 11); gY = scratch(pr, 12); gζ = scratch(pr, 13)
@@ -833,10 +959,12 @@ function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothi
         @inbounds for m in 1:n1
             sm = (m >= 2 ? pr.dl[node(pr, m - 1)] / 2 * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.dl[node(pr, m)] / 2 * rz[m, j, i] : 0.0)
             X = rx[m, j, i]; Y = ry[m, j, i]
-            gζ[m, j, i] = (pr.px[m, j, i] * X + pr.py[m, j, i] * Y + pr.zζ[m, j, i] * sm) / pr.zden[m, j, i]
+            gζ[m, j, i] = (pr.px[m, j, i] * X + pr.py[m, j, i] * Y + pr.zζ[m, j, i] * sm + (cζ === nothing ? 0.0 : cζ[m, j, i])) /
+                          pr.zden[m, j, i]
             gX[m, j, i] = pr.pXx[m, j, i] * X + pr.pXy[m, j, i] * Y + pr.zX[m, j, i] * sm
             gY[m, j, i] = pr.pYx[m, j, i] * X + pr.pYy[m, j, i] * Y + pr.zY[m, j, i] * sm
             cX === nothing || (gX[m, j, i] += cX[m, j, i]; gY[m, j, i] += cY[m, j, i])
+            cu === nothing || (out[m, j, i] += cu[m, j, i])                # (slot 1 is overwritten with δc below)
         end
     end
     sddx!(a, gX, pr.dx, par); tmap!(-, t, t, a); sddy!(a, gY, pr.dy); tmap!(-, t, t, a)     # Dᵀ = −D
@@ -911,12 +1039,16 @@ function Jfull!(pr::TP, fx, fy, fz, v)
     return fx, fy, fz
 end
 
-""":full: out = Jᵀ (gx, gy, gz) of r̃ per face (row n1 ignored), through the legacy JᵀJ with level cotangents (and those
-of ∂_xδz, ∂_yδz from the z̄ terms)."""
-function JTfull!(pr::TP, out, gx, gy, gz)
-    n1, ny, nx = pr.n1, pr.ny, pr.nx
+"""
+:full: out = Jᵀ (gx, gy, gz) of r̃ per face (row n1 ignored), through the legacy JᵀJ with level cotangents (and those
+of ∂_xδz, ∂_yδz from the z̄ terms). withM: (hx, hy, hz), the cotangents of M̃ per face, added: onto the levels as
+s_f/2 each, then through δ(eL)_c = (eL_ζ)_c ζ + (eL_X)_c ∂_xδz + (eL_Y)_c ∂_yδz − (eL)_c δ ln P.
+"""
+function JTfull!(pr::TP, out, gx, gy, gz, hx = nothing, hy = nothing, hz = nothing)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; mk = pr.mk
     rx = buf(pr, :jtf_rx, n1, ny, nx); ry = buf(pr, :jtf_ry, n1, ny, nx); rz = buf(pr, :jtf_rz, n1, ny, nx)
     cX = buf(pr, :jtf_cx, n1, ny, nx); cY = buf(pr, :jtf_cy, n1, ny, nx)
+    cζ = hx === nothing ? cX : buf(pr, :jtf_cz, n1, ny, nx); cu = hx === nothing ? cX : buf(pr, :jtf_cu, n1, ny, nx)   # (concrete types)
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1
@@ -926,30 +1058,116 @@ function JTfull!(pr::TP, out, gx, gy, gz)
                 rz[m, j, i] = m < n1 ? pr.fr[m, j, i] * (gz[m, j, i] - pr.zbx[m, j, i] * gx[m, j, i] - pr.zby[m, j, i] * gy[m, j, i]) : 0.0
                 cX[m, j, i] = -0.5 * ((m < n1 ? pr.Fz[m, j, i] * gx[m, j, i] : 0.0) + (m > 1 ? pr.Fz[m-1, j, i] * gx[m-1, j, i] : 0.0))
                 cY[m, j, i] = -0.5 * ((m < n1 ? pr.Fz[m, j, i] * gy[m, j, i] : 0.0) + (m > 1 ? pr.Fz[m-1, j, i] * gy[m-1, j, i] : 0.0))
+                if hx !== nothing
+                    a = m < n1 ? 0.5 * pr.sf[m, j, i] : 0.0; b = m > 1 ? 0.5 * pr.sf[m-1, j, i] : 0.0
+                    lx = (m < n1 ? a * hx[m, j, i] : 0.0) + (m > 1 ? b * hx[m-1, j, i] : 0.0)
+                    ly = (m < n1 ? a * hy[m, j, i] : 0.0) + (m > 1 ? b * hy[m-1, j, i] : 0.0)
+                    lz = (m < n1 ? a * hz[m, j, i] : 0.0) + (m > 1 ? b * hz[m-1, j, i] : 0.0)
+                    cζ[m, j, i] = mk[1][m, j, i] * lx + mk[2][m, j, i] * ly + mk[3][m, j, i] * lz
+                    cX[m, j, i] += mk[4][m, j, i] * lx + mk[5][m, j, i] * ly + mk[6][m, j, i] * lz
+                    cY[m, j, i] += mk[7][m, j, i] * lx + mk[8][m, j, i] * ly + mk[9][m, j, i] * lz
+                    cu[m, j, i] = -(mk[10][m, j, i] * lx + mk[11][m, j, i] * ly + mk[12][m, j, i] * lz)
+                end
             end
         end
     end
-    return JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY)
+    return hx === nothing ? JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY) : JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY, cζ, cu)
 end
 
-"""J v of the balance model's residual rows (legacy: Jop!; :full: Jfull!)."""
-Jbal!(pr::TP, jx, jy, jz, v) = full(pr) ? Jfull!(pr, jx, jy, jz, v) : Jop!(pr, jx, jy, jz, v)
+"""
+withM: (mx, my, mz) = J v of M̃ per face (row n1 zero), after `Jfull!` (its Jop! leaves δ ln P, δz, ∂_xδz, ∂_yδz in
+scratch 4–7): δM̃_f = s_f (δ(eL)_k + δ(eL)_k+1)/2, δ(eL) as in `JTfull!`, ζ from δz as in Jop!.
+"""
+function Jm!(pr::TP, mx, my, mz)
+    n1 = pr.n1; du = scratch(pr, 4); dz = scratch(pr, 5); X = scratch(pr, 6); Y = scratch(pr, 7); mk = pr.mk
+    @cols i j pr.nx pr.ny begin
+        @inbounds begin
+            ax = 0.0; ay = 0.0; az = 0.0
+            for m in 1:n1
+                zm = m == 1 ? dz[1, j, i] : dz[m-1, j, i]
+                ζ = m < n1 ? (zm - dz[m+1, j, i]) / pr.zden[m, j, i] : (dz[n1-1, j, i] - dz[n1, j, i]) / pr.zden[m, j, i]
+                x = X[m, j, i]; y = Y[m, j, i]; d = du[m, j, i]
+                lx = mk[1][m, j, i] * ζ + mk[4][m, j, i] * x + mk[7][m, j, i] * y - mk[10][m, j, i] * d
+                ly = mk[2][m, j, i] * ζ + mk[5][m, j, i] * x + mk[8][m, j, i] * y - mk[11][m, j, i] * d
+                lz = mk[3][m, j, i] * ζ + mk[6][m, j, i] * x + mk[9][m, j, i] * y - mk[12][m, j, i] * d
+                if m >= 2
+                    h = 0.5 * pr.sf[m-1, j, i]
+                    mx[m-1, j, i] = h * (ax + lx); my[m-1, j, i] = h * (ay + ly); mz[m-1, j, i] = h * (az + lz)
+                end
+                ax = lx; ay = ly; az = lz
+            end
+            mx[n1, j, i] = my[n1, j, i] = mz[n1, j, i] = 0.0
+        end
+    end
+    return mx, my, mz
+end
+
+"""withM, in place: (jx, jy, jz, mx, my, mz) ← wf K (δr̃, δM̃) per face (`model_grad`; row n1 zero)."""
+function model_weight!(pr::TP, jx, jy, jz, mx, my, mz)
+    wf = pr.wf; n1 = pr.n1
+    @cols i j pr.nx pr.ny begin
+        @inbounds begin
+            for f in 1:n1-1
+                w = wf[f]
+                a1, a2, a3, a4, a5, a6 = model_grad(pr, f, j, i, jx[f, j, i], jy[f, j, i], jz[f, j, i], mx[f, j, i], my[f, j, i], mz[f, j, i])
+                jx[f, j, i] = w * a1; jy[f, j, i] = w * a2; jz[f, j, i] = w * a3
+                mx[f, j, i] = w * a4; my[f, j, i] = w * a5; mz[f, j, i] = w * a6
+            end
+            jx[n1, j, i] = jy[n1, j, i] = jz[n1, j, i] = mx[n1, j, i] = my[n1, j, i] = mz[n1, j, i] = 0.0
+        end
+    end
+end
+
+"""J v of the balance model's residual rows (legacy: Jop!; face models: Jfull!, and withM δM̃ by Jm! into the buffers
+:jb_m* that `wnorm2` reads)."""
+function Jbal!(pr::TP, jx, jy, jz, v)
+    faces(pr) || return Jop!(pr, jx, jy, jz, v)
+    Jfull!(pr, jx, jy, jz, v)
+    withM(pr) && Jm!(pr, buf(pr, :jb_mx, size(jx)...), buf(pr, :jb_my, size(jx)...), buf(pr, :jb_mz, size(jx)...))
+    return jx, jy, jz
+end
 
 """out = Jᵀ W R at the evaluated state, the gradient of Φ/2 (legacy weights wc, wf; :full: wf on every face component)."""
 function wgrad!(pr::TP, out)
-    full(pr) || return JTop!(pr, out, pr.Rx .* pr.wc, pr.Ry .* pr.wc, pr.Rz .* vcat(pr.wf, 0.0))
-    w = vcat(pr.wf, 0.0)
-    return JTfull!(pr, out, pr.Fx .* w, pr.Fy .* w, pr.Fz .* w)
+    faces(pr) || return JTop!(pr, out, pr.Rx .* pr.wc, pr.Ry .* pr.wc, pr.Rz .* vcat(pr.wf, 0.0))
+    d = size(pr.Fx)
+    gx = buf(pr, :wg_x, d...); gy = buf(pr, :wg_y, d...); gz = buf(pr, :wg_z, d...)
+    tmap!(identity, gx, pr.Fx); tmap!(identity, gy, pr.Fy); tmap!(identity, gz, pr.Fz)
+    withM(pr) || return (face_weight!(pr, gx, gy, gz); JTfull!(pr, out, gx, gy, gz))
+    hx = tmap!(identity, buf(pr, :wg_mx, d...), pr.Mx); hy = tmap!(identity, buf(pr, :wg_my, d...), pr.My)
+    hz = tmap!(identity, buf(pr, :wg_mz, d...), pr.Mz)
+    model_weight!(pr, gx, gy, gz, hx, hy, hz)                     # Jᵀ wf K (r̃, M̃)
+    return JTfull!(pr, out, gx, gy, gz, hx, hy, hz)
 end
 
-"""Σ w (Jδ)² of Jbal! output (the weights of Φ)."""
+""":full, in place: (jx, jy, jz) ← wf (jx, jy, jz) per face (row n1 zero)."""
+function face_weight!(pr::TP, jx, jy, jz)
+    wf = pr.wf; n1 = pr.n1
+    @cols i j pr.nx pr.ny begin
+        @inbounds begin
+            for f in 1:n1-1
+                jx[f, j, i] *= wf[f]; jy[f, j, i] *= wf[f]; jz[f, j, i] *= wf[f]
+            end
+            jx[n1, j, i] = jy[n1, j, i] = jz[n1, j, i] = 0.0
+        end
+    end
+end
+
+"""Σ w (Jδ)² of Jbal! output (the weights of Φ; withM: Σ wf (δr̃, δM̃)·K (δr̃, δM̃), δM̃ from the buffers of Jbal!)."""
 function wnorm2(pr::TP, jx, jy, jz)
-    acc = zeros(size(jx, 2), size(jx, 3)); fu = full(pr)
+    acc = zeros(size(jx, 2), size(jx, 3)); fu = faces(pr); mm = withM(pr)
+    mx = mm ? buf(pr, :jb_mx, size(jx)...) : jx; my = mm ? buf(pr, :jb_my, size(jx)...) : jx; mz = mm ? buf(pr, :jb_mz, size(jx)...) : jx
     @cols i j size(jx, 3) size(jx, 2) begin
         a = 0.0
         @inbounds for m in 1:pr.n1
             fu || (a += pr.wc[m] * (jx[m, j, i]^2 + jy[m, j, i]^2))
-            m < pr.n1 && (a += pr.wf[m] * (fu ? jx[m, j, i]^2 + jy[m, j, i]^2 + jz[m, j, i]^2 : jz[m, j, i]^2))
+            m < pr.n1 || continue
+            if mm
+                a1, a2, a3, a4, a5, a6 = model_grad(pr, m, j, i, jx[m, j, i], jy[m, j, i], jz[m, j, i], mx[m, j, i], my[m, j, i], mz[m, j, i])
+                a += pr.wf[m] * (a1 * jx[m, j, i] + a2 * jy[m, j, i] + a3 * jz[m, j, i] + a4 * mx[m, j, i] + a5 * my[m, j, i] + a6 * mz[m, j, i])
+            else
+                a += pr.wf[m] * (fu ? jx[m, j, i]^2 + jy[m, j, i]^2 + jz[m, j, i]^2 : jz[m, j, i]^2)
+            end
         end
         acc[j, i] = a
     end
@@ -959,7 +1177,13 @@ end
 function Aop!(pr::TP, out, v)
     jx = scratch(pr, 1); jy = scratch(pr, 2); jz = scratch(pr, 3)
     n1 = pr.n1; wc = pr.wc; wf = pr.wf
-    if full(pr)
+    if withM(pr)
+        Jfull!(pr, jx, jy, jz, v)
+        d = size(jx); mx = buf(pr, :ap_mx, d...); my = buf(pr, :ap_my, d...); mz = buf(pr, :ap_mz, d...)
+        Jm!(pr, mx, my, mz)
+        model_weight!(pr, jx, jy, jz, mx, my, mz)
+        JTfull!(pr, out, jx, jy, jz, mx, my, mz)
+    elseif faces(pr)
         Jfull!(pr, jx, jy, jz, v)
         @cols i j pr.nx pr.ny begin
             @inbounds for f in 1:n1-1
@@ -996,7 +1220,11 @@ layer-median rows on the faces, horizontal s̄_f ((Gh_f + Gh_f+1)/2 − q̄_f (S
 S_f+1)) (ρ̄, q̄, s̄ the layer medians of s_f/Δz_f, Rz_f/Δz_f and s_f), all weighted by wf. The Cartesian −z̄ δr̃_z of the
 horizontal rows only through its square: the vertical row weighted by 1 + the layer median of |z̄|² (the cross terms
 with the horizontal rows change sign with z̄ across a layer; on the 11×12 τ fixture this cuts CG by 8–19 %, the q̄
-term changes it by ≤ 2 % but makes the preconditioner exact on a horizontally uniform cube)."""
+term changes it by ≤ 2 % but makes the preconditioner exact on a horizontally uniform cube). withM: the rows of r̃ with
+the layer medians of the diagonal of its metric K (`model_diag`: K_zz on the vertical row, (K_xx + K_yy)/2 on the
+horizontal ones and on the z̄ part); the h–z coupling of K (b not along an axis) and the M̃ rows (the Lorentz force
+through the heights, not in the legacy rows either, and −M̃ δ ln P, whose horizontal parts change sign across a layer)
+are left out."""
 function setprec!(pr::TP)
     pr.prec == :fourier || colblocks!(pr)
     pr.prec == :block && return pr
@@ -1020,16 +1248,17 @@ function setprec!(pr::TP)
     end
     Gh = -(W .* S); for m in 2:n1; Gh[m, m] -= 1; end
     d = pr.fdamp && pr.mlm > 0 ? pr.ereg .+ pr.mlm .* gmedians(par, pr.dlm) : pr.ereg   # the damping of Aop!, layer medians
-    if full(pr)                                                # the face rows (δΔz_f = (S_f − S_f+1) δ)
+    if faces(pr)                                                # the face rows (δΔz_f = (S_f − S_f+1) δ)
         ρ = gmedians(par, pr.fr); q = gmedians(par, pr.fq); sb = gmedians(par, pr.sf)
         Hf = zeros(n1 - 1, n1)                                 # s̄ (Ḡh − q̄ S̄): the Cartesian −r̃_z δz̄ with r̃_z = s q
         for f in 1:n1-1
             for l in 1:n1; Hf[f, l] = sb[f] / 2 * (Gh[f, l] + Gh[f+1, l] - q[f] * (S[f, l] + S[f+1, l])); end
             for l in 1:n1; Gz[f, l] = ρ[f] * (Gz[f, l] - q[f] * (S[f, l] - S[f+1, l])); end
         end
-        kz = 1 .+ gmedians(par, pr.zbx .^ 2 .+ pr.zby .^ 2)[1:n1-1]   # −z̄ δr̃_z: its square on the vertical row
-        A = Gz' * Diagonal(pr.wf .* kz) * Gz + Diagonal(d)
-        B = Hf' * Diagonal(pr.wf) * Hf
+        z2 = gmedians(par, pr.zbx .^ 2 .+ pr.zby .^ 2)[1:n1-1]        # −z̄ δr̃_z: its square on the vertical row
+        kzz, khh = withM(pr) ? model_diag(pr) : (ones(n1 - 1), ones(n1 - 1))
+        A = Gz' * Diagonal(pr.wf .* (kzz .+ khh .* z2)) * Gz + Diagonal(d)
+        B = Hf' * Diagonal(pr.wf .* khh) * Hf
     else
         A = Gz' * Diagonal(pr.wf) * Gz + Diagonal(d)
         B = Gh' * Diagonal(pr.wc) * Gh
@@ -1038,6 +1267,20 @@ function setprec!(pr::TP)
     E = eigen(Symmetric(Li * B * Li'))
     Q = E.vectors' * Li
     pr.Q = ComplexF64.(Q); pr.Qt = ComplexF64.(Matrix(Q')); pr.λ = max.(E.values, 0.0)
+end
+
+"""withM: layer medians of the r̃ part of the face metric K, K_zz = b_z² + (α² + e²)(1 − b_z²) and (K_xx + K_yy)/2 (1 for
+:suppressed), for the Fourier rows (`setprec!`)."""
+function model_diag(pr::TP)
+    n1 = pr.n1; kz = buf(pr, :md_z, n1, pr.ny, pr.nx); kh = buf(pr, :md_h, n1, pr.ny, pr.nx)
+    @cols i j pr.nx pr.ny begin
+        @inbounds for f in 1:n1
+            bz2 = pr.bfz[f, j, i]^2; t = pr.mal[f, j, i]^2 + pr.mee[f, j, i]^2
+            kz[f, j, i] = bz2 + t * (1 - bz2); kh[f, j, i] = ((1 - bz2) + t * (1 + bz2)) / 2
+        end
+    end
+    pr.bal == :suppressed && return ones(n1 - 1), ones(n1 - 1)
+    return gmedians(pr.par, kz)[1:n1-1], gmedians(pr.par, kh)[1:n1-1]
 end
 
 function Minv!(pr::TP, out, r)
@@ -1085,16 +1328,20 @@ falls back to :fourier). The field-dependent terms that stall the Fourier precon
 :full: the same level rows, mapped onto the faces of their column R as Jfull! does (r̃_h = s_f,R (R_h,f + R_h,f+1)/2;
 r̃_z = (s_f/Δz_f)_R (Rz_f − (Rz_f/Δz_f) δΔz_f), the δΔz term in P's own rows only; the Cartesian −z̄_R δr̃_z, and
 −r̃_z,R δz̄ in the neighbours' rows), every component weighted by wf: the exact diagonal blocks of J̃ᵀWJ̃ + ereg, the
-per-column s_f, s_f/Δz_f and z̄ the layer-median Fourier rows lose.
+per-column s_f, s_f/Δz_f and z̄ the layer-median Fourier rows lose. withM: the rows of δM̃ too (P's own: eL_ζ ζ − eL δ ln P;
+the neighbours': eL_X or eL_Y of R times the step's weight on δz_P), with the face metric K of the row's column
+(`addgram_model!`).
 """
 function colblocks!(pr::TP)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
     size(pr.blk) == (n1, n1, ny, nx) || (pr.blk = zeros(n1, n1, ny, nx))
     size(pr.dlm) == (n1, ny, nx) || (pr.dlm = zeros(n1, ny, nx))
-    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = full(pr)
+    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = faces(pr)
     Wh = xhalo(par, pr.W); Xxh = xhalo(par, pr.pXx); Xyh = xhalo(par, pr.pXy); zXh = xhalo(par, pr.zX); vdh = xhalo(par, pr.vd)
     sfh = fu ? xhalo(par, pr.sf) : Wh; frh = fu ? xhalo(par, pr.fr) : Wh       # :full: face scales of the x neighbours
     Fzh = fu ? xhalo(par, pr.Fz) : Wh; zbxh = fu ? xhalo(par, pr.zbx) : Wh; zbyh = fu ? xhalo(par, pr.zby) : Wh
+    mm = withM(pr); mk = pr.mk                                  # withM: the x neighbours' eL_X and face maps
+    mXh = mm ? [xhalo(par, mk[a]) for a in 4:6] : [Wh]; kph = mm ? [xhalo(par, A) for A in (pr.bfx, pr.bfy, pr.bfz, pr.mal, pr.mcc, pr.mee)] : [Wh]
     hf = [pr.dl[node(pr, f)] / 2 for f in 1:n1-1]
     wh = fu ? vcat(pr.wf, 0.0) : pr.wc                          # weights of the horizontal rows (:full: faces, row n1 zero)
     nfail = Threads.Atomic{Int}(0)
@@ -1104,6 +1351,8 @@ function colblocks!(pr::TP)
         cW = zeros(n1); c1 = zeros(n1); c2 = zeros(n1); cT = zeros(n1); cV = zeros(n1)        # neighbour coefficients
         cS = zeros(n1); cR = zeros(n1)                                                        # :full: s_f, s_f/Δz_f of R
         cF = zeros(n1); cZx = zeros(n1); cZy = zeros(n1)                                      # :full: r̃_z, z̄x, z̄y of R
+        Mx = zeros(n1, n1); My = zeros(n1, n1); Mz = zeros(n1, n1)                            # withM: rows of δM̃
+        cL = zeros(n1, 3); cK = zeros(n1, 6); G6 = zeros(n1, 6)                               # withM: R's eL_X|Y, maps; scratch
         Bc = zeros(n1, n1)                                                                    # the block before chol_shift!
     end begin
         @inbounds begin
@@ -1150,7 +1399,20 @@ function colblocks!(pr::TP)
                 end
                 for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
             end
-            addgram!(B, Jx, Jy, Jz, wh, pr.wf)
+            if mm                                               # δM̃ of P's own faces: δ(eL) = eL_ζ ζ − eL δ ln P (X, Y: neighbours)
+                for m in 1:n1, l in 1:n1
+                    zt = Zt[l, m]; Mx[l, m] = mk[1][m, j, i] * zt; My[l, m] = mk[2][m, j, i] * zt; Mz[l, m] = mk[3][m, j, i] * zt
+                end
+                for m in 2:n1; Mx[m, m] -= mk[10][m, j, i]; My[m, m] -= mk[11][m, j, i]; Mz[m, m] -= mk[12][m, j, i]; end
+                face_rows!(Mx, My, Mz, @view(pr.sf[:, j, i]))
+                for f in 1:n1
+                    cK[f, 1] = pr.bfx[f, j, i]; cK[f, 2] = pr.bfy[f, j, i]; cK[f, 3] = pr.bfz[f, j, i]
+                    cK[f, 4] = pr.mal[f, j, i]; cK[f, 5] = pr.mcc[f, j, i]; cK[f, 6] = pr.mee[f, j, i]
+                end
+                addgram_model!(B, Jx, Jy, Jz, Mx, My, Mz, pr.wf, cK, G6)
+            else
+                addgram!(B, Jx, Jy, Jz, wh, pr.wf)
+            end
             # rows of the four neighbours R: their centred differences take column P with weight s. Along x,
             # δR_x = −∂_xδu + (pXx − W) X + pXy-part in R_y, T from zX; along y the same with the roles of x and y swapped
             for nb in 1:4
@@ -1162,11 +1424,20 @@ function colblocks!(pr::TP)
                             cT[m] = pr.zX[m, j, ii]; cV[m] = pr.vd[m, j, ii]
                             fu && (cS[m] = pr.sf[m, j, ii]; cR[m] = pr.fr[m, j, ii]; cF[m] = pr.Fz[m, j, ii];
                                    cZx[m] = pr.zbx[m, j, ii]; cZy[m] = pr.zby[m, j, ii])
+                            if mm
+                                for a in 1:3; cL[m, a] = mk[3+a][m, j, ii]; end
+                                cK[m, 1] = pr.bfx[m, j, ii]; cK[m, 2] = pr.bfy[m, j, ii]; cK[m, 3] = pr.bfz[m, j, ii]
+                                cK[m, 4] = pr.mal[m, j, ii]; cK[m, 5] = pr.mcc[m, j, ii]; cK[m, 6] = pr.mee[m, j, ii]
+                            end
                         else
                             h = ii > nx ? 2 : 1
                             cW[m] = Wh[h][m, j]; c1[m] = Xxh[h][m, j]; c2[m] = Xyh[h][m, j]; cT[m] = zXh[h][m, j]; cV[m] = vdh[h][m, j]
                             fu && (cS[m] = sfh[h][m, j]; cR[m] = frh[h][m, j]; cF[m] = Fzh[h][m, j];
                                    cZx[m] = zbxh[h][m, j]; cZy[m] = zbyh[h][m, j])
+                            if mm
+                                for a in 1:3; cL[m, a] = mXh[a][h][m, j]; end
+                                for a in 1:6; cK[m, a] = kph[a][h][m, j]; end
+                            end
                         end
                     end
                     Ja, Jb = Jx, Jy                             # Ja: the component whose derivative is along the step
@@ -1177,6 +1448,11 @@ function colblocks!(pr::TP)
                         cT[m] = pr.zY[m, jj, i]; cV[m] = pr.vd[m, jj, i]
                         fu && (cS[m] = pr.sf[m, jj, i]; cR[m] = pr.fr[m, jj, i]; cF[m] = pr.Fz[m, jj, i];
                                cZx[m] = pr.zbx[m, jj, i]; cZy[m] = pr.zby[m, jj, i])
+                        if mm
+                            for a in 1:3; cL[m, a] = mk[6+a][m, jj, i]; end
+                            cK[m, 1] = pr.bfx[m, jj, i]; cK[m, 2] = pr.bfy[m, jj, i]; cK[m, 3] = pr.bfz[m, jj, i]
+                            cK[m, 4] = pr.mal[m, jj, i]; cK[m, 5] = pr.mcc[m, jj, i]; cK[m, 6] = pr.mee[m, jj, i]
+                        end
                     end
                     Ja, Jb = Jy, Jx
                 end
@@ -1204,7 +1480,15 @@ function colblocks!(pr::TP)
                     end
                     for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
                 end
-                addgram!(B, Jx, Jy, Jz, wh, pr.wf)
+                if mm                                           # δM̃ of R's faces: eL_X (x step) or eL_Y (y step) of R × ds δz_P
+                    for m in 1:n1, l in 1:n1
+                        zz = ds * Zm[l, m]; Mx[l, m] = cL[m, 1] * zz; My[l, m] = cL[m, 2] * zz; Mz[l, m] = cL[m, 3] * zz
+                    end
+                    face_rows!(Mx, My, Mz, cS)
+                    addgram_model!(B, Jx, Jy, Jz, Mx, My, Mz, pr.wf, cK, G6)
+                else
+                    addgram!(B, Jx, Jy, Jz, wh, pr.wf)
+                end
             end
             for m in 1:n1
                 pr.dlm[m, j, i] = B[m, m]
@@ -1215,6 +1499,39 @@ function colblocks!(pr::TP)
     end
     gcount(par, nfail[]) == 0 || error("colblocks!: a column block is not positive definite")
     return pr
+end
+
+"""Level rows (stored as columns) onto the faces in place: column f ← s_f (column f + column f+1)/2; column n1 zero."""
+function face_rows!(Mx, My, Mz, s)
+    n1 = size(Mx, 1)
+    @inbounds for f in 1:n1-1
+        h = 0.5 * s[f]
+        for l in 1:n1
+            Mx[l, f] = h * (Mx[l, f] + Mx[l, f+1]); My[l, f] = h * (My[l, f] + My[l, f+1]); Mz[l, f] = h * (Mz[l, f] + Mz[l, f+1])
+        end
+    end
+    @inbounds for l in 1:n1; Mx[l, n1] = My[l, n1] = Mz[l, n1] = 0.0; end
+    return Mx, My, Mz
+end
+
+"""withM: B += Σ_f wf (J_r, J_M)_fᵀ K_f (J_r, J_M)_f (lower triangle; face f's rows stored as column f of Jx … Mz; K_f
+from its maps cK[f, :] = (b, α, c, e), `model_grad`; G scratch (n1, 6))."""
+function addgram_model!(B, Jx, Jy, Jz, Mx, My, Mz, wf, cK, G)
+    n1 = size(B, 1)
+    @inbounds for r in 1:n1-1
+        w = wf[r]; bx = cK[r, 1]; by = cK[r, 2]; bz = cK[r, 3]; α = cK[r, 4]; c = cK[r, 5]; e = cK[r, 6]
+        for b in 1:n1
+            g = model_grad(bx, by, bz, α, c, e, Jx[b, r], Jy[b, r], Jz[b, r], Mx[b, r], My[b, r], Mz[b, r])
+            for a in 1:6; G[b, a] = w * g[a]; end
+        end
+        for b in 1:n1
+            g1 = G[b, 1]; g2 = G[b, 2]; g3 = G[b, 3]; g4 = G[b, 4]; g5 = G[b, 5]; g6 = G[b, 6]
+            @simd for a in b:n1
+                B[a, b] += Jx[a, r] * g1 + Jy[a, r] * g2 + Jz[a, r] * g3 + Mx[a, r] * g4 + My[a, r] * g5 + Mz[a, r] * g6
+            end
+        end
+    end
+    return B
 end
 
 """B += Jxᵀ diag(wc) Jx + Jyᵀ diag(wc) Jy + Jzᵀ diag(wf) Jz (lower triangle; J rows stored as the columns of Jx, Jy, Jz)."""
@@ -1343,9 +1660,10 @@ Problem on the τ grid from the start heights z0 (the cut level from `logtau_cut
 of the cut level. Weights and regularisation are set by `solve_tau`; `evaluate!`, `Jop!` and `JTop!` work on `pr`.
 """
 function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0, S = nothing, mu = 1.0,
-                  slant = (0.0, 0.0), balance = :vertical, precond = :fourier, klow = 8, mass = false, balance_model = :legacy)
+                  slant = (0.0, 0.0), balance = :vertical, precond = :fourier, klow = 8, mass = false, balance_model = :legacy,
+                  suppress_beta_star = 0.5, aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0)
     nt, ny, nx = size(lT); NX = par.NX
-    balance_model in (:legacy, :full) || error("tp_setup: balance_model must be :legacy or :full, got :$balance_model")
+    balance_model in BALANCE_MODELS || error("tp_setup: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     kc = argmin(abs.(lt .- logtau_cut)); n1 = nt - kc + 1
     zrel = z0[1:kc, :, :] .- z0[kc:kc, :, :]
     c = z0[kc, :, :]
@@ -1359,15 +1677,17 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
     prec = precond in (:block, :hybrid) && NX >= 3 && ny >= 3 ? precond : :fourier
     wk = prec == :hybrid ? vec([Float64((fftfreq(NX)[kx] * NX)^2 + (jr[1] + jl - 2)^2 <= klow^2) for kx in 1:NX, jl in 1:length(jr)]) :
          ones(length(s2))
-    Z() = zeros(n1, ny, nx); N3() = zeros(nt, ny, nx); F() = balance_model == :full ? Z() : zeros(0, 0, 0)
+    fm = balance_model != :legacy; mm = balance_model in (:suppressed, :anisotropic)
+    Z() = zeros(n1, ny, nx); N3() = zeros(nt, ny, nx); F() = fm ? Z() : zeros(0, 0, 0); G() = mm ? Z() : zeros(0, 0, 0)
     pr = TP(par, S, tab, g, nt, kc, n1, ny, nx, dx, dy, LN10 .* lt, diff(LN10 .* lt), lT, Bx, By, Bz, zrel, N3(),
             N3(), N3(), N3(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(),
             ones(n1), ones(n1 - 1), zeros(n1), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), Float64[], s2,
             zeros(ComplexF64, n1, NX * length(jr)), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), ones(n1, ny, nx),
             Float64(mu), Float64(slant[1]), Float64(slant[2]), balance == :vertical, Z(), Z(),
             prec, zeros(0, 0, 0, 0), wk, zeros(0, 0, 0), 0.0, true, mass, Array{Float64,3}[],
-            Dict{Symbol,Array{Float64,3}}(), kc, balance_model, (balance_model == :full ? ones(n1, ny, nx) : zeros(0, 0, 0)),
-            F(), F(), F(), F(), F(), F(), F())
+            Dict{Symbol,Array{Float64,3}}(), kc, balance_model, (fm ? ones(n1, ny, nx) : zeros(0, 0, 0)),
+            F(), F(), F(), F(), F(), F(), F(), [G() for _ in 1:(mm ? 12 : 0)], G(), G(), G(), G(), G(), G(), G(), G(), G(), G(),
+            Float64.((suppress_beta_star, aniso_p, aniso_beta_star, aniso_eps)))
     return pr, c
 end
 
@@ -1520,10 +1840,19 @@ function qualify_interval(pr::TP, par, rhs, δ, ereg0, Φ; tol = 1e-2, maxit = 4
 end
 
 """Reused weights (`solve_tau` keyword): lengths n1, n1 − 1, n1, all finite and positive, and the cut level and grid
-of the solve that made them when recorded (info.weights carries kc, n1, NX, ny). :full (`sf` = this rank's (n1, ny, nx)
-size): the weights must carry the frozen face scales `sf` of that size, finite and positive on the faces (part of Φ);
-legacy weights must not."""
-function check_weights(w, n1, kc, NX, ny, sf = nothing)
+of the solve that made them when recorded (info.weights carries kc, n1, NX, ny). Face models (`sf` = this rank's (n1, ny,
+nx) size): the weights must carry the frozen face scales `sf` of that size, finite and positive on the faces (part of Φ);
+legacy weights must not. `field` (suppressed, anisotropic): also the frozen b_f (`bfx`, `bfy`, `bfz`, finite) and β_f
+(`beta`, > 0, Inf allowed) of that size."""
+function check_weights(w, n1, kc, NX, ny, sf = nothing; field = false)
+    if field
+        for k in (:bfx, :bfy, :bfz, :beta)
+            hasproperty(w, k) || error("solve_tau: this balance model needs the face field data $k with the weights (info.weights of such a solve)")
+            size(getproperty(w, k)) == sf || error("solve_tau: face field data $k have size $(size(getproperty(w, k))), expected $sf")
+        end
+        all(isfinite, w.bfx) && all(isfinite, w.bfy) && all(isfinite, w.bfz) || error("solve_tau: face field directions must be finite")
+        all(>(0), w.beta) && !any(isnan, w.beta) || error("solve_tau: face β must be > 0")
+    end
     if sf === nothing
         hasproperty(w, :sf) && error("solve_tau: weights carry face scales sf (balance_model = :full); this solve is :legacy")
     else
@@ -1606,7 +1935,10 @@ value of the slot-1 level, so the two references can end apart by such a shift.
 (`face_scales!`) and returned with the weights (`info.weights.sf`, required by and checked with `weights`). Vertical
 columns (slant (0, 0)) and horiz_weight = 1 only; every `precond` (column blocks of the face rows, `colblocks!`; :fourier
 recommended for the steps, module header), the stop qualification and the final stationarity solve on the column blocks
-as legacy; RMS = √(Φ/W) with W = 3 Σ wf per column.
+as legacy; RMS = √(Φ/W) with W = 3 Σ wf per column. `:suppressed` (`suppress_beta_star`) and `:anisotropic`
+(`aniso_p`, `aniso_beta_star`, `aniso_eps`): the model rows of each face (`model_maps!`, module header) with b_f, β_f
+frozen at the start (`face_fields!`) and returned with the weights (`bfx`, `bfy`, `bfz`, `beta`; required by `weights`,
+which then give the maps with this solve's parameters); the same limits and W.
 """
 function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = -4.0, max_steps = 60, rtol = 1e-4,
                    n_consec = 3, cg_maxit = 80,
@@ -1616,17 +1948,19 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    cg_cap = 200, eta_min = 0.005, eta_max = 0.1, precond = :fourier, klow = 8,
                    damping = :reg, cap_frac = 0.5, mlm_min = 0.01, weights = nothing, qualify = true, qual_tol = 1e-2,
                    qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
-                   layer_scales = nothing, height_reference = :cut, balance_model = :legacy)
+                   layer_scales = nothing, height_reference = :cut, balance_model = :legacy, suppress_beta_star = 0.5,
+                   aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0)
     nt, ny, nx = size(lT); NX = par.NX
-    balance_model in (:legacy, :full) || H.invalid("solve_tau: balance_model must be :legacy or :full, got :$balance_model")
-    if balance_model == :full                        # first version: vertical columns, Φ's own weights
-        slant == (0.0, 0.0) || H.invalid("solve_tau: balance_model = :full is not implemented for the inclined geometry")
-        horiz_weight == 1 || H.invalid("solve_tau: balance_model = :full is not implemented with horiz_weight ≠ 1")
+    balance_model in BALANCE_MODELS || H.invalid("solve_tau: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
+    if balance_model != :legacy                      # first version of the face models: vertical columns, Φ's own weights
+        slant == (0.0, 0.0) || H.invalid("solve_tau: balance_model = :$balance_model is not implemented for the inclined geometry")
+        horiz_weight == 1 || H.invalid("solve_tau: balance_model = :$balance_model is not implemented with horiz_weight ≠ 1")
     end
     height_reference in (:cut, :tau1) || error("solve_tau: height_reference must be :cut or :tau1, got :$height_reference")
     sw = precond == :switch; nsw = 0                 # nsw: the step after which :switch changed to column blocks
     pr, c = tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = logtau_cut, S = S, mu = mu, slant = slant,
-                     balance = balance, precond = sw ? :block : precond, klow = klow, mass = mass, balance_model = balance_model)
+                     balance = balance, precond = sw ? :block : precond, klow = klow, mass = mass, balance_model = balance_model,
+                     suppress_beta_star = suppress_beta_star, aniso_p = aniso_p, aniso_beta_star = aniso_beta_star, aniso_eps = aniso_eps)
     sw = sw && pr.prec == :block                     # tp_setup falls back to :fourier where blocks are not possible
     sw && (pr.prec = :fourier)
     kc, n1 = pr.kc, pr.n1
@@ -1650,11 +1984,13 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         c .= @view pr.z[pr.kref, :, :]
     end
     Hb, dzf, Wtot = tp_weights!(pr, g, dx; scales = layer_scales)
-    fu = full(pr); fu && face_scales!(pr)            # s_f = Δz_f of the start, frozen with the weights
+    fu = faces(pr); fu && face_scales!(pr)            # s_f = Δz_f of the start, frozen with the weights
+    mm = withM(pr); mm && face_fields!(pr, u)        # b_f, β_f of the start, frozen too
     if weights !== nothing                           # the objective of another solve (same cube, grid and cut)
-        check_weights(weights, n1, kc, NX, ny, fu ? size(pr.sf) : nothing)
+        check_weights(weights, n1, kc, NX, ny, fu ? size(pr.sf) : nothing; field = mm)
         pr.wc = copy(weights.wc); pr.wf = copy(weights.wf); pr.ereg = copy(weights.ereg)
         fu && (pr.sf .= weights.sf)
+        mm && (pr.bfx .= weights.bfx; pr.bfy .= weights.bfy; pr.bfz .= weights.bfz; pr.beta .= weights.beta; model_maps!(pr))
         Wtot = (2 * sum(pr.wc) + sum(pr.wf)) * ny * NX
     elseif horiz_weight != 1                         # sensitivity of the solution to the residual metric: ereg stays as computed
         pr.wc .*= horiz_weight
@@ -1663,6 +1999,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     fu && (Wtot = 3 * sum(pr.wf) * ny * NX)          # :full: three components on every face
     wts = (wc = copy(pr.wc), wf = copy(pr.wf), ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
     fu && (wts = merge(wts, (sf = copy(pr.sf),)))    # :full: the frozen face scales are part of Φ
+    mm && (wts = merge(wts, (bfx = copy(pr.bfx), bfy = copy(pr.bfy), bfz = copy(pr.bfz), beta = copy(pr.beta))))
     k0 = argmin(abs.(lt .- (mass ? 1.5 : 0.0)))              # a level near τ = 1 (mass axis: τ is not on it; log10 m ≈ 1.5)
     zlab = mass ? @sprintf("z(log m=%.2f)", lt[k0]) : "z(τ=1)"; axlab = mass ? "log10 m" : "log10 τ"
     zq() = gquantiles(par, pr.z[k0, :, :], [0.01, 0.5, 0.99]) ./ 1e3
