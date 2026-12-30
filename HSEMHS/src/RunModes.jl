@@ -45,6 +45,7 @@ function tau_setup(cfg, tag, mode::Symbol)
                                 qual_maxit = P.qual_maxit, horiz_weight = P.horiz_weight,
                                 lnp_bound = P.lnp_bound, cut_dlnp = P.cut_dlnp, balance_model = Symbol(P.balance_model),
                                 suppress_beta_star = P.suppress_beta_star, aniso_beta_star = P.aniso_beta_star, aniso_p = P.aniso_p, aniso_eps = P.aniso_eps,
+                                beta_update = Symbol(P.beta_update),
                                 height_reference = Symbol(P.height_reference))
     poisson = mass && gn !== nothing ? PoissonMassOptions(gn) : gn
     logm0(s) = MPI.Comm_rank(MPI.COMM_WORLD) == 0 && (println(@sprintf("[%7.1fs] %s: %s", time() - t0, tag, s)); flush(stdout))

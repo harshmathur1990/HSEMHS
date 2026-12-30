@@ -104,6 +104,7 @@ Base.@kwdef struct PoissonTauOptions
     aniso_beta_star::Float64 = 0.135  # anisotropic balance: β*, p, ε
     aniso_p::Float64 = 0.62
     aniso_eps::Float64 = 0.0
+    beta_update::Symbol = :frozen     # face β of the weighted models: :frozen at the start | :consistent (hybrid only)
     height_reference::Symbol = :cut   # :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
 end
 
@@ -272,6 +273,9 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, isfinite(o.aniso_beta_star) && o.aniso_beta_star > 0, "poisson aniso_beta_star must be finite and > 0")
     push_if!(e, isfinite(o.aniso_p) && o.aniso_p > 0, "poisson aniso_p must be finite and > 0")
     push_if!(e, isfinite(o.aniso_eps) && o.aniso_eps >= 0, "poisson aniso_eps must be finite and ≥ 0")
+    push_if!(e, o.beta_update in (:frozen, :consistent), "poisson beta_update must be :frozen or :consistent, got :$(o.beta_update)")
+    push_if!(e, o.beta_update != :consistent || (o.balance_model == :anisotropic && o.aniso_eps > 0),
+             "beta_update = consistent is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
     push_if!(e, o.height_reference in (:cut, :tau1), "poisson height_reference must be :cut or :tau1, got :$(o.height_reference)")
     push_if!(e, o.height_reference != :tau1 || o.polish == 0, "poisson height_reference = :tau1 is not implemented with polish > 0")
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
@@ -1001,7 +1005,8 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         mass = mass_mode(ws.mode), layer_scales = ws.layer_scales,
                                                         height_reference = o.height_reference, balance_model = o.balance_model,
                                                         suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
-                                                        aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps)
+                                                        aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps,
+                                                        beta_update = o.beta_update)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing
