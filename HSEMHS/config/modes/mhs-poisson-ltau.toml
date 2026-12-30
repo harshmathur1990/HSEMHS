@@ -24,6 +24,9 @@ logtau_cut = -4.0                 # vertical depth of the cut (cut_frame = "vert
 # lm = "gain"
 # forcing = "ew"
 # precond = "switch"
+# height_reference = "tau1"      # the height unknown of a column at log10 τ = 0 instead of at the cut (same Φ, another solver path)
+# balance_model = "legacy"       # legacy only for now (full | suppressed | anisotropic, with aniso_beta_star, aniso_p, aniso_eps: later)
+# start_file = ""                # start state from a file: not implemented yet
 
 # [view]                          # line of sight (default: vertical, mu = 1); see Configuration in the manual
 # mu = 0.3

@@ -112,6 +112,10 @@ to `mhs-poisson-z`.
 | `horiz_weight` | `1.0` | τ, m | Factor on the weights of the horizontal residuals (sensitivity tests). |
 | `lnp_bound` | `0.0` | τ, m | Diagnostic: > 0 keeps every solved ln P within ± this of the start. |
 | `cut_dlnp` | `0.0` | τ, m | Diagnostic: added to the starting ln P on the cut level and below. |
+| `height_reference` | `"cut"` | τ, m | Level whose height is the unknown of each column: `cut`, or `tau1`, the level nearest log₁₀ τ = 0 (log₁₀ m = 1.5 on the mass axis; the cut when that level is above it). The same objective and minimum by another solver path (heights may differ by a column shift in the Nyquist mode, which the centred differences of Φ do not see); not with the adjoint or tangent. |
+| `balance_model` | `"legacy"` | τ, m | Force balance of the residual. Only `legacy` is implemented; `full`, `suppressed` and `anisotropic` are reserved. |
+| `aniso_beta_star`, `aniso_p`, `aniso_eps` | `0.135`, `0.62`, `0.0` | τ, m | Parameters of the `anisotropic` balance (reserved). |
+| `start_file` | `""` | τ, m | Start state from a file (reserved; not implemented yet). |
 
 The faster settings used for the benchmarks are `lm = "gain"`, `forcing = "ew"`, `precond = "switch"`.
 

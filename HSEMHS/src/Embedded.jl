@@ -99,6 +99,11 @@ Base.@kwdef struct PoissonTauOptions
     lnp_bound::Float64 = 0.0          # > 0: every solved ln P kept within ± this of the start (diagnostic box; 0 = none)
     cut_dlnp::Float64 = 0.0           # added to ln P of the start on the cut level and below (boundary-pressure sensitivity)
     polish::Int = 0                   # Newton steps (exact Hessian) after the solve, to the stationary point the adjoint differentiates
+    balance_model::Symbol = :legacy   # :legacy | :full | :suppressed | :anisotropic (only :legacy implemented)
+    aniso_beta_star::Float64 = 0.135  # anisotropic balance: β*, p, ε
+    aniso_p::Float64 = 0.62
+    aniso_eps::Float64 = 0.0
+    height_reference::Symbol = :cut   # :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
 end
 
 """
@@ -251,6 +256,14 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, o.polish >= 0, "poisson polish must be ≥ 0")
     push_if!(e, o.damping in (:reg, :marquardt), "poisson damping must be :reg or :marquardt, got :$(o.damping)")
     push_if!(e, o.damping != :marquardt || o.precond in (:block, :hybrid), "poisson damping = :marquardt needs precond :block or :hybrid")
+    push_if!(e, o.balance_model in (:legacy, :full, :suppressed, :anisotropic),
+             "poisson balance_model must be :legacy, :full, :suppressed or :anisotropic, got :$(o.balance_model)")
+    push_if!(e, !(o.balance_model in (:full, :suppressed, :anisotropic)), "poisson balance_model = $(o.balance_model) is not implemented yet")
+    push_if!(e, isfinite(o.aniso_beta_star) && o.aniso_beta_star > 0, "poisson aniso_beta_star must be finite and > 0")
+    push_if!(e, isfinite(o.aniso_p) && o.aniso_p > 0, "poisson aniso_p must be finite and > 0")
+    push_if!(e, isfinite(o.aniso_eps) && o.aniso_eps >= 0, "poisson aniso_eps must be finite and ≥ 0")
+    push_if!(e, o.height_reference in (:cut, :tau1), "poisson height_reference must be :cut or :tau1, got :$(o.height_reference)")
+    push_if!(e, o.height_reference != :tau1 || o.polish == 0, "poisson height_reference = :tau1 is not implemented with polish > 0")
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
     kc, n = cut_levels(o, lt, mu)
     push_if!(e, kc >= 2, "$at selects the top level; the cut must leave at least one fixed level above it")
@@ -957,7 +970,8 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         eta_max = o.eta_max, precond = o.precond, klow = o.klow, damping = o.damping,
                                                         qual_maxit = o.qual_maxit, horiz_weight = o.horiz_weight,
                                                         lnp_bound = o.lnp_bound, cut_dlnp = o.cut_dlnp,
-                                                        mass = mass_mode(ws.mode), layer_scales = ws.layer_scales)
+                                                        mass = mass_mode(ws.mode), layer_scales = ws.layer_scales,
+                                                        height_reference = o.height_reference)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

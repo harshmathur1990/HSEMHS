@@ -44,6 +44,7 @@ include("test_los_field.jl")
 include("test_block.jl")
 include("test_warm.jl")
 include("test_logm.jl")
+include("test_height_reference.jl")
 include("test_adjoint.jl")
 
 # multi-rank tests: the same checks on 2, 4 and 6 ranks

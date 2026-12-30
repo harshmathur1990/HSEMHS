@@ -378,6 +378,7 @@ that the weights multiply, `Sc` (n1: Σ Rx² + Ry²) and `Sf` (n1 − 1: Σ R_z�
 instead of new arrays (the Hessian–vector products of the CG iterations).
 """
 function resid_vjp(pr::TP, u, c; set::Union{Nothing,Symbol} = nothing)
+    pr.kref == pr.kc || error("resid_vjp: the adjoint takes slot 1 as the cut height (kref = kc)")
     Φ, bad = evaluate!(pr, u, c)
     bad == 0 || H.invalid("resid_vjp: the state is outside the EOS table")
     nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
@@ -509,6 +510,7 @@ Adjoint of the heights at the evaluated state of pr (z_kc = c, z_k = c + zrel_k 
 height cotangent zb (nt): returns (c̄, z̄rel, ū, X̄).
 """
 function heights_vjp(pr::TP, u, zb)
+    pr.kref == pr.kc || error("heights_vjp: the adjoint takes slot 1 as the cut height (kref = kc)")
     nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
     cb = zeros(ny, nx); zrelb = zeros(kc, ny, nx); ub = zeros(nt, ny, nx); Xb = zeros(nt, ny, nx)
     @cols i j nx ny begin

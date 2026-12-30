@@ -356,6 +356,7 @@ mutable struct TP
     mass::Bool                                      # the axis is log10 m: a = μ m/ρ (else log10 τ: a = μ τ/χ)
     tmp::Vector{Array{Float64,3}}                   # scratch (n1, ny, nx) of the operator kernels, see `scratch`
     bufs::Dict{Symbol,Array{Float64,3}}             # named scratch of the residual kernels and their adjoints, see `buf`
+    kref::Int                                       # level whose height is slot 1 (kref ≥ kc; kc: the cut height, `href`)
 end
 
 """Named scratch array of size `dims` (allocated on first use and reused; contents undefined on entry). Each kernel uses
@@ -384,6 +385,8 @@ inclined(pr::TP) = pr.tx != 0 || pr.ty != 0
 vertical(pr::TP) = pr.vert && inclined(pr)
 
 node(pr, m) = pr.kc + m - 1
+"""Node of the reference level whose height is unknown slot 1 (1: the cut level)."""
+href(pr) = pr.kref - pr.kc + 1
 
 """o .= A[ks, :, :] for a (k, j, i) array (threaded; a plain `A[ks, :, :]` runs on one thread)."""
 function levels!(o, A, ks)
@@ -456,13 +459,17 @@ function evaluate!(pr::TP, u, c)
                 pr.q[m, j, i] = exp(r - lp); ρu[m, j, i] = dr
                 a = pr.mu * exp(pr.lτ[k] - c0); pr.a[m, j, i] = a; pr.aχ[m, j, i] = a * dc
             end
-            pr.z[kc, j, i] = c[j, i]
-            for k in 1:kc-1
-                pr.z[k, j, i] = c[j, i] + pr.zrel[k, j, i]
-            end
-            for m in 1:n1-1
+            pr.z[pr.kref, j, i] = c[j, i]                 # down from the reference level, up from it to the cut
+            for m in href(pr):n1-1
                 k = node(pr, m)
                 pr.z[k+1, j, i] = pr.z[k, j, i] - pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i])
+            end
+            for m in href(pr)-1:-1:1
+                k = node(pr, m)
+                pr.z[k, j, i] = pr.z[k+1, j, i] + pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i])
+            end
+            for k in 1:kc-1
+                pr.z[k, j, i] = pr.z[kc, j, i] + pr.zrel[k, j, i]
             end
         end
     end
@@ -640,18 +647,26 @@ function phi(pr::TP)
     return gsum(pr.par, sum(s))
 end
 
-"""(jx, jy, jz) = J v; v slot 1 = δc, slots 2… = δ ln P."""
+"""(jx, jy, jz) = J v; v slot 1 = δc (δz at the reference level), slots 2… = δ ln P."""
 function Jop!(pr::TP, jx, jy, jz, v)
-    n1, ny, nx = pr.n1, pr.ny, pr.nx
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; mr = href(pr)
     du = scratch(pr, 4); dz = scratch(pr, 5); t = scratch(pr, 6); t2 = scratch(pr, 7)
     @cols i j nx ny begin
         @inbounds begin
             du[1, j, i] = 0.0
             for m in 2:n1; du[m, j, i] = v[m, j, i]; end
-            dz[1, j, i] = v[1, j, i]
-            for f in 1:n1-1
+            # δa = −aχ δu: δz_f+1 = δz_f + h (aχ δu)_f,f+1 below the reference node, δz_f = δz_f+1 − h (aχ δu)_f,f+1 above it
+            dz[mr, j, i] = v[1, j, i]
+            for f in mr:n1-1
                 h = pr.dl[node(pr, f)] / 2
                 dz[f+1, j, i] = dz[f, j, i] + h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i])
+            end
+            for f in mr-1:-1:1
+                h = pr.dl[node(pr, f)] / 2
+                dz[f, j, i] = dz[f+1, j, i] - h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i])
+            end
+            for f in 1:n1-1
+                h = pr.dl[node(pr, f)] / 2
                 jz[f, j, i] = du[f+1, j, i] - du[f, j, i] - h * (pr.dw[f, j, i] * du[f, j, i] + pr.dw[f+1, j, i] * du[f+1, j, i])
             end
             jz[n1, j, i] = 0.0
@@ -666,7 +681,7 @@ function Jop!(pr::TP, jx, jy, jz, v)
         @inbounds begin
             Tp = 0.0
             for m in 1:n1
-                zm = m == 1 ? dz[1, j, i] : dz[m-1, j, i]          # δz above the cut = δc
+                zm = m == 1 ? dz[1, j, i] : dz[m-1, j, i]          # δz above the cut = δz at the cut
                 ζ = m < n1 ? (zm - dz[m+1, j, i]) / pr.zden[m, j, i] : (dz[n1-1, j, i] - dz[n1, j, i]) / pr.zden[m, j, i]
                 X = t[m, j, i]; Y = t2[m, j, i]
                 jx[m, j, i] += pr.px[m, j, i] * ζ + pr.pXx[m, j, i] * X + pr.pYx[m, j, i] * Y
@@ -703,7 +718,7 @@ end
 
 """out = Jᵀ (rx, ry, rz)."""
 function JTop!(pr::TP, out, rx0, ry0, rz)
-    n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; mr = href(pr)
     rx, ry = vertical(pr) ? vertical_weights(pr, rx0, ry0, rz) : (rx0, ry0)   # one assignment: no boxed captures
     a = scratch(pr, 8); b = scratch(pr, 9); t = scratch(pr, 10); gX = scratch(pr, 11); gY = scratch(pr, 12); gζ = scratch(pr, 13)
     sddx!(out, rx, pr.dx, par); sddy!(a, ry, pr.dy)            # (−D)ᵀ = D
@@ -743,9 +758,19 @@ function JTop!(pr::TP, out, rx0, ry0, rz)
                 r = rz[f, j, i]
                 out[f+1, j, i] += r * (1 - h * pr.dw[f+1, j, i])
                 out[f, j, i] += r * (-1 - h * pr.dw[f, j, i])
-                G += t[f+1, j, i]; tc += t[f+1, j, i]
-                out[f, j, i] += h * pr.aχ[f, j, i] * G
-                out[f+1, j, i] += h * pr.aχ[f+1, j, i] * G
+                tc += t[f+1, j, i]
+                if f >= mr                                     # faces below the reference node move the nodes under them
+                    G += t[f+1, j, i]
+                    out[f, j, i] += h * pr.aχ[f, j, i] * G
+                    out[f+1, j, i] += h * pr.aχ[f+1, j, i] * G
+                end
+            end
+            G = 0.0
+            for f in 1:mr-1                                    # faces above it, with the opposite sign, the nodes over them
+                h = pr.dl[node(pr, f)] / 2
+                G += t[f, j, i]
+                out[f, j, i] -= h * pr.aχ[f, j, i] * G
+                out[f+1, j, i] -= h * pr.aχ[f+1, j, i] * G
             end
             out[1, j, i] = tc                                  # slot 1 is δc (ln P at k_c is fixed)
         end
@@ -804,11 +829,12 @@ function setprec!(pr::TP)
         Gz[f, f+1] = 1 - h * dw[f+1]
         f >= 2 && (Gz[f, f] = -1 - h * dw[f])
     end
-    S = zeros(n1, n1)                                          # δz_m = δc + Σ S[m, m'] δu_m'
+    S = zeros(n1, n1)                                          # δz_m = δc + Σ S[m, m'] δu_m' (δc at the reference node)
+    mr = href(pr)
     for m in 1:n1
         S[m, 1] = 1.0
-        for f in 1:m-1
-            h = pr.dl[node(pr, f)] / 2
+        for f in (m >= mr ? (mr:m-1) : (m:mr-1))
+            h = (m >= mr ? 1 : -1) * pr.dl[node(pr, f)] / 2
             f >= 2 && (S[m, f] += h * aχ[f])
             S[m, f+1] += h * aχ[f+1]
         end
@@ -870,7 +896,7 @@ function colblocks!(pr::TP)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
     size(pr.blk) == (n1, n1, ny, nx) || (pr.blk = zeros(n1, n1, ny, nx))
     size(pr.dlm) == (n1, ny, nx) || (pr.dlm = zeros(n1, ny, nx))
-    vt = vertical(pr); tx = pr.tx; ty = pr.ty
+    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr)
     Wh = xhalo(par, pr.W); Xxh = xhalo(par, pr.pXx); Xyh = xhalo(par, pr.pXy); zXh = xhalo(par, pr.zX); vdh = xhalo(par, pr.vd)
     hf = [pr.dl[node(pr, f)] / 2 for f in 1:n1-1]
     nfail = Threads.Atomic{Int}(0)
@@ -881,11 +907,16 @@ function colblocks!(pr::TP)
     end begin
         @inbounds begin
             B = @view pr.blk[:, :, j, i]; fill!(B, 0.0)
-            fill!(Zm, 0.0); Zm[1, 1] = 1.0                      # Zm[:, m] = row m of the δz map (transposed)
-            for f in 1:n1-1
+            fill!(Zm, 0.0); Zm[1, mr] = 1.0                     # Zm[:, m] = row m of the δz map (transposed)
+            for f in mr:n1-1                                    # down from the reference node
                 for l in 1:f; Zm[l, f+1] = Zm[l, f]; end
                 f >= 2 && (Zm[f, f+1] += hf[f] * pr.aχ[f, j, i])
                 Zm[f+1, f+1] += hf[f] * pr.aχ[f+1, j, i]
+            end
+            for f in mr-1:-1:1                                  # up from it to the cut
+                for l in 1:n1; Zm[l, f] = Zm[l, f+1]; end
+                f >= 2 && (Zm[f, f] -= hf[f] * pr.aχ[f, j, i])
+                Zm[f+1, f] -= hf[f] * pr.aχ[f+1, j, i]
             end
             for m in 1:n1
                 a, b = m == n1 ? (n1 - 1, n1) : (m == 1 ? 1 : m - 1, m + 1)
@@ -1086,7 +1117,7 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
             zeros(ComplexF64, n1, NX * length(jr)), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), ones(n1, ny, nx),
             Float64(mu), Float64(slant[1]), Float64(slant[2]), balance == :vertical, Z(), Z(),
             prec, zeros(0, 0, 0, 0), wk, zeros(0, 0, 0), 0.0, true, mass, Array{Float64,3}[],
-            Dict{Symbol,Array{Float64,3}}())
+            Dict{Symbol,Array{Float64,3}}(), kc)
     return pr, c
 end
 
@@ -1306,6 +1337,12 @@ it limited are counted in `info.work.feas_limited`); failed trials log their out
 Diagnostics (not for production): `lnp_bound` > 0 projects every trial onto |ln P − ln P_start| ≤ lnp_bound on the solved
 levels (the line search still needs a decrease of Φ); `cut_dlnp` adds a constant to ln P of the start on the cut level
 and below, i.e. multiplies the fixed cut pressure by e^cut_dlnp.
+`height_reference = :tau1`: the height unknown of each column (slot 1, which ereg[1], dc_cap and the preconditioners act on)
+is z at the level nearest log10 τ = 0 (mass axis: log10 m = 1.5, as the logged z quantiles) instead of at the cut, the
+heights built down and up from it (`href`); levels above the cut still move with the cut level. A relabelling of the
+unknowns: same Φ and minimisers, another solver path. A reference level at or above the cut is the cut (:cut). Φ does
+not see a column shift in the Nyquist mode of an even grid dimension (centred differences); ereg[1] holds it at its start
+value of the slot-1 level, so the two references can end apart by such a shift.
 """
 function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = -4.0, max_steps = 60, rtol = 1e-4,
                    n_consec = 3, cg_maxit = 80,
@@ -1315,8 +1352,9 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    cg_cap = 200, eta_min = 0.005, eta_max = 0.1, precond = :fourier, klow = 8,
                    damping = :reg, cap_frac = 0.5, mlm_min = 0.01, weights = nothing, qualify = true, qual_tol = 1e-2,
                    qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
-                   layer_scales = nothing)
+                   layer_scales = nothing, height_reference = :cut)
     nt, ny, nx = size(lT); NX = par.NX
+    height_reference in (:cut, :tau1) || error("solve_tau: height_reference must be :cut or :tau1, got :$height_reference")
     sw = precond == :switch; nsw = 0                 # nsw: the step after which :switch changed to column blocks
     pr, c = tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = logtau_cut, S = S, mu = mu, slant = slant,
                      balance = balance, precond = sw ? :block : precond, klow = klow, mass = mass)
@@ -1338,6 +1376,10 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                 work = WORK0, phi_floor = NaN, roundoff = :none)
         return u, copy(z0), NaN, NaN, 0, kc, info
     end
+    if height_reference == :tau1                     # unknown slot 1 = the height of the level nearest τ = 1 (same heights)
+        pr.kref = max(argmin(abs.(lt .- (mass ? 1.5 : 0.0))), kc)   # a reference at or above the cut: the cut (legacy)
+        c .= @view pr.z[pr.kref, :, :]
+    end
     Hb, dzf, Wtot = tp_weights!(pr, g, dx; scales = layer_scales)
     if weights !== nothing                           # the objective of another solve (same cube, grid and cut)
         check_weights(weights, n1, kc, NX, ny)
@@ -1352,8 +1394,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     zlab = mass ? @sprintf("z(log m=%.2f)", lt[k0]) : "z(τ=1)"; axlab = mass ? "log10 m" : "log10 τ"
     zq() = gquantiles(par, pr.z[k0, :, :], [0.01, 0.5, 0.99]) ./ 1e3
     Φ, _ = evaluate!(pr, u, c); Φ0 = Φ
-    logf(@sprintf("start: cut at %s = %.2f (level %d, %d ln P levels + 1 height per column), Φ %.6e, RMS %.4e | %s | %s p1/p50/p99 %.1f / %.1f / %.1f km",
-                  axlab, lt[kc], kc, n1 - 1, Φ, sqrt(Φ / Wtot), bands(pr, lt, Hb, dzf), zlab, zq()...))
+    logf(@sprintf("start: cut at %s = %.2f (level %d, %d ln P levels + 1 height per column at level %d), Φ %.6e, RMS %.4e | %s | %s p1/p50/p99 %.1f / %.1f / %.1f km",
+                  axlab, lt[kc], kc, n1 - 1, pr.kref, Φ, sqrt(Φ / Wtot), bands(pr, lt, Hb, dzf), zlab, zq()...))
     reason = :max_steps
     Φfl = phi_floor(pr, u)
     if sqrt(Φ0 / Wtot) <= rms_atol || Φ0 == 0 || Φ0 <= Φfl

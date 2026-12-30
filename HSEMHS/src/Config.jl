@@ -127,6 +127,12 @@ const CONFIG_SCHEMA = [
         "horiz_weight" => 1.0,         # ltau/logm: factor on the horizontal weights of Φ (sensitivity tests; E unchanged)
         "lnp_bound" => 0.0,            # ltau/logm: > 0 keeps every solved ln P within ± this of the start (diagnostic)
         "cut_dlnp" => 0.0,             # ltau/logm: added to the start ln P on the cut level and below (diagnostic)
+        "balance_model" => "legacy",   # ltau/logm: legacy | full | suppressed | anisotropic (only legacy implemented)
+        "aniso_beta_star" => 0.135,    # ltau/logm: anisotropic balance parameters (β*, p, ε)
+        "aniso_p" => 0.62,
+        "aniso_eps" => 0.0,
+        "height_reference" => "cut",   # ltau/logm: cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
+        "start_file" => "",            # ltau/logm: start state from a file (not implemented yet)
     ],
     "tau_grid" => [                  # column-hse-ltau, mhs-poisson-ltau and the logm modes
         "align" => "ptot",             # ptot: P + B²/2μ₀ equal at one height; none: z = 0 at log10 τ (logm: log10 m) = 0 per column
@@ -266,7 +272,8 @@ end
 load_config(path::AbstractString) = parse_config(read(path, String); path = path)
 
 """Keys added after configs were hashed: part of the hash only when set to a non-default value."""
-const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp"]),
+const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp",
+                                                "balance_model", "aniso_beta_star", "aniso_p", "aniso_eps", "height_reference", "start_file"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
 
 """SHA-256 of the canonical parsed config, excluding keys irrelevant to restart identity."""
