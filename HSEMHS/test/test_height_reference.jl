@@ -30,7 +30,7 @@
     @testset "option validation and config" begin
         lt = fx.lt
         @test isempty(H.option_errors(H.PoissonTauOptions(height_reference = :tau1), lt))
-        for (o, msg) in ((H.PoissonTauOptions(balance_model = :full), "not implemented yet"),
+        for (o, msg) in ((H.PoissonTauOptions(balance_model = :suppressed), "not implemented yet"),
                          (H.PoissonTauOptions(balance_model = :anisotropic), "not implemented yet"),
                          (H.PoissonTauOptions(balance_model = :bogus), "balance_model must be"),
                          (H.PoissonTauOptions(aniso_beta_star = 0.0), "aniso_beta_star"),
