@@ -264,7 +264,6 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, !(o.balance_model in (:suppressed, :anisotropic)), "poisson balance_model = $(o.balance_model) is not implemented yet")
     if o.balance_model == :full                                    # first version of the face balance
         push_if!(e, !slanted, "poisson balance_model = :full is not implemented for the inclined geometry with mu < 1 (plane_parallel is)")
-        push_if!(e, o.precond == :fourier, "poisson balance_model = :full needs precond = :fourier, got :$(o.precond)")
         push_if!(e, o.polish == 0, "poisson balance_model = :full is not implemented with polish > 0")
         push_if!(e, o.horiz_weight == 1, "poisson balance_model = :full is not implemented with horiz_weight ≠ 1")
     end

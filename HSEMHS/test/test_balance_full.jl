@@ -2,7 +2,8 @@
 # s_f = Δz_f of the start, Φ = Σ_f wf |r̃_f|². The JVP against central differences, the dot test and Aop! = JᵀWJ + ereg;
 # r̃_z = Rz at the start (the vertical part of Φ is legacy's); on a horizontally uniform cube without field the Fourier
 # preconditioner is exact and legacy and full solves reach the same ln P; a structured cube with field converges; the
-# limits of the first version are refused.
+# column blocks are the exact diagonal blocks of the operator and reach the Fourier solves' solution; the limits of the
+# first version are refused.
 
 @isdefined(ETABLE) || include("embedded_helpers.jl")
 
@@ -102,6 +103,40 @@
         @test maximum(abs, x .- v) <= 1e-6 * maximum(abs, v)
     end
 
+    # colblocks! of :full: the diagonal blocks of J̃ᵀWJ̃ + ereg (+ Marquardt μ diag), probed with unit vectors through
+    # Aop! (the face rows of the column and of its four neighbours), and the block solve inverts them
+    @testset "column blocks: exact diagonal blocks ($(mass ? "mass" : "τ") axis, height_reference $hr, μ_LM $mlm)" for (mass, hr, mlm) in
+            ((false, :cut, 0.0), (false, :tau1, 0.0), (true, :cut, 0.3), (true, :tau1, 0.0))
+        pr, u, c = problem(:full; mass = mass, hr = hr)
+        pr.prec = :block; PT.setprec!(pr)
+        mlm > 0 && (pr.mlm = mlm; PT.setprec!(pr))
+        n1 = pr.n1; e = zeros(n1, ny, nx); out = similar(e)
+        r = randn(MersenneTwister(4), n1, ny, nx); x = similar(r); PT.Minv!(pr, x, r)
+        eb = 0.0; ei = 0.0
+        for (j, i) in ((1, 1), (ny, nx), (5, 6), (ny, 1), (1, nx))
+            A = zeros(n1, n1)
+            for m in 1:n1
+                fill!(e, 0.0); e[m, j, i] = 1.0; PT.Aop!(pr, out, e); A[:, m] = out[:, j, i]
+            end
+            L = LowerTriangular(pr.blk[:, :, j, i])
+            eb = max(eb, maximum(abs, L * L' .- A) / maximum(abs, A))
+            ei = max(ei, norm(A * x[:, j, i] .- r[:, j, i]) / norm(r[:, j, i]))
+        end
+        @info "full column blocks" mass hr mlm block_rel = eb inverse_residual = ei
+        @test eb <= 1e-10
+        @test ei <= 1e-8                                      # the block solve: limited by the conditioning of the block
+    end
+
+    @testset "chol_shift!: a block indefinite in rounding is factored with a diagonal shift" begin
+        B = ones(3, 3); δ = PT.chol_shift!(B, similar(B))     # PSD and singular: the plain factorisation fails
+        L = LowerTriangular(B)
+        @test δ == 1e-12
+        @test L * L' ≈ ones(3, 3) + δ * I rtol = 1e-12
+        A = [4.0 2.0; 2.0 3.0]; B = copy(A)
+        @test PT.chol_shift!(B, similar(B)) == 0 && LowerTriangular(B) * LowerTriangular(B)' ≈ A
+        @test PT.chol_shift!(-ones(2, 2), zeros(2, 2)) == -1
+    end
+
     solve(bm; lT = fx.lnT, B = (fx.Bx, fx.By, fx.Bz), mass = false, hr = :cut, kw...) = begin
         lt = mass ? lm0 : fx.lt
         lnP, z0, _ = PT.column_hse_tau(par, lt, lT, B..., tab, g; mass = mass)
@@ -125,13 +160,32 @@
     @testset "structured cube with field: converges ($(mass ? "mass" : "τ") axis, height_reference $hr)" for (mass, hr) in
             ((false, :cut), (false, :tau1), (true, :cut))
         a = solve(:legacy; mass = mass, hr = hr, gn_tol = 1e-4); b = solve(:full; mass = mass, hr = hr, gn_tol = 1e-4)
-        @info "structured cube: legacy vs full" mass hr legacy = (Φ0 = a.Φ0, Φ = a.Φ, steps = a.steps, reason = a.info.reason, cg = a.info.work.cg, gn = a.info.gn_decrement) full = (Φ0 = b.Φ0, Φ = b.Φ, steps = b.steps, reason = b.info.reason, cg = b.info.work.cg, gn = b.info.gn_decrement) cg_per_step_legacy = a.cg cg_per_step_full = b.cg
-        @test b.info.reason == :converged
-        @test b.info.gn_decrement < 1e-4
-        @test all(diff(vcat(b.Φ0, b.Φs)) .< 0)                # Φ decreases on every accepted step
-        @test b.Φ < 0.1 * b.Φ0
+        ab = solve(:legacy; mass = mass, hr = hr, gn_tol = 1e-4, precond = :block)
+        bb = solve(:full; mass = mass, hr = hr, gn_tol = 1e-4, precond = :block)
+        row(r) = (Φ0 = r.Φ0, Φ = r.Φ, steps = r.steps, reason = r.info.reason, cg = r.info.work.cg, cg_step = r.cg,
+                  s_step = r.info.work.step_s / max(r.steps, 1), qual_cg = r.info.work.qual_cg, gn = r.info.gn_decrement)
+        @info "structured cube: CG per step and seconds per step (first runs include compilation)" mass hr legacy_fourier = row(a) legacy_block = row(ab) full_fourier = row(b) full_block = row(bb)
+        for r in (b, bb)
+            @test r.info.reason == :converged
+            @test r.info.gn_decrement < 1e-4
+            @test all(diff(vcat(r.Φ0, r.Φs)) .< 0)            # Φ decreases on every accepted step
+            @test r.Φ < 0.1 * r.Φ0
+        end
         @test b.info.work.cg <= 3 * a.info.work.cg + 50       # the face preconditioner works about as well as legacy's
+        mass || @test bb.info.work.cg < b.info.work.cg        # τ axis: the column blocks see the per-column s_f (mass axis: not)
         @test haskey(b.info.weights, :sf) && !haskey(a.info.weights, :sf)
+    end
+
+    @testset "column blocks and Fourier: the same solution ($(mass ? "mass" : "τ") axis, height_reference $hr)" for (mass, hr) in
+            ((false, :cut), (false, :tau1), (true, :cut), (true, :tau1))
+        f = solve(:full; mass = mass, hr = hr, gn_tol = 1e-9, precond = :fourier)
+        b = solve(:full; mass = mass, hr = hr, gn_tol = 1e-9, precond = :block)
+        du = maximum(abs, f.u .- b.u)
+        @info "full: Fourier vs column blocks at gn_tol 1e-9" mass hr Φ = (f.Φ, b.Φ) steps = (f.steps, b.steps) cg = (f.info.work.cg, b.info.work.cg) reason = (f.info.reason, b.info.reason) du
+        @test f.info.reason == :converged && b.info.reason == :converged
+        @test f.Φ0 == b.Φ0
+        @test b.Φ ≈ f.Φ rtol = 1e-6
+        @test du < 1e-5
     end
 
     @testset "weights with the face scales: the same objective" begin
@@ -153,8 +207,11 @@
         full(; kw...) = H.PoissonTauOptions(; balance_model = :full, kw...)
         @test isempty(H.option_errors(full(), lt))
         @test isempty(H.option_errors(H.PoissonMassOptions(logm_cut = -1.5, balance_model = :full), lm0))
-        for (o, kw, msg) in ((full(precond = :block), (;), "precond = :fourier"), (full(precond = :switch), (;), "precond = :fourier"),
-                             (full(polish = 3), (;), "polish"), (full(horiz_weight = 2.0), (;), "horiz_weight"),
+        for p in (:block, :hybrid, :switch)                    # the column blocks of :full (colblocks!)
+            @test isempty(H.option_errors(full(precond = p), lt))
+        end
+        @test isempty(H.option_errors(full(precond = :block, damping = :marquardt), lt))
+        for (o, kw, msg) in ((full(polish = 3), (;), "polish"), (full(horiz_weight = 2.0), (;), "horiz_weight"),
                              (full(), (slanted = true,), "inclined geometry"),
                              (H.PoissonTauOptions(balance_model = :suppressed), (;), "not implemented yet"),
                              (H.PoissonTauOptions(balance_model = :anisotropic), (;), "not implemented yet"))
@@ -163,7 +220,6 @@
         mk(o, v) = H.prepare_embedded(comm, :mhs_poisson_ltau; axis = lt, x = fx.x, y = fx.y, eos = tab, g = g,
                                       column = H.ColumnTauOptions(align = "ptot"), poisson = o, view = v)
         @test_throws H.InvalidInput mk(full(), H.ViewOptions(mu = 0.6, azimuth_deg = 30.0, geometry = :inclined))
-        @test_throws H.InvalidInput mk(full(precond = :hybrid), H.ViewOptions())
         @test_throws H.InvalidInput mk(full(polish = 3), H.ViewOptions())
         @test_throws H.InvalidInput mk(H.PoissonTauOptions(balance_model = :anisotropic), H.ViewOptions())
         lnP, z0, _ = PT.column_hse_tau(par, lt, fx.lnT, fx.Bx, fx.By, fx.Bz, tab, g)
@@ -194,11 +250,13 @@
              E = @allocated(PT.evaluate!(pr, u, c)))
         end
         pl = problem(:legacy); l = allocs(pl...); f = allocs(problem(:full)...)
+        pb = problem(:full); pb[1].prec = :block; pb[1].mlm = 0.3; fb = allocs(pb...)   # column blocks, Marquardt term in Aop!
         slab = 8 * pl[1].n1 * ny * nx                         # bytes of one (n1, ny, nx) array
-        @info "bytes per call (legacy, full)" l f slab
+        @info "bytes per call (legacy, full, full with column blocks)" l f fb slab
         # the extra bytes are the task bookkeeping of the extra threaded loops (one or two per call), less than an array
         for k in (:A, :M, :J, :JT, :E)
             @test getproperty(f, k) - getproperty(l, k) < slab
+            @test getproperty(fb, k) - getproperty(l, k) < slab
         end
     end
 end

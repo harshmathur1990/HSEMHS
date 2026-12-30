@@ -39,7 +39,10 @@
 # r̃_z = Rz at the start, and Φ = Σ_f wf |r̃_f|² (wf the legacy face weight). Every model is r̃ = A_f G̃_f + C_f M̃_f with
 # per-face maps fixed by the (fixed) field; :full is A = C = I, i.e. r̃ itself (Fx, Fy, Fz). The Jacobian is the legacy
 # one averaged onto the faces, plus δ(1/Δz_f) from the δz the legacy JVP builds; the Fourier preconditioner is the
-# layer-median A + |k|² B of these face rows. Vertical columns only (no slant), Fourier preconditioner, no polish.
+# layer-median A + |k|² B of these face rows; the column blocks (`colblocks!`) are the exact diagonal blocks of J̃ᵀWJ̃,
+# per-column s_f and s_f/Δz_f included (:block, :hybrid, :switch; and the stop qualification). On the 64² crop of a
+# Bifrost τ cube neither beats the Fourier one in Gauss–Newton steps or time (the outer steps, not CG, limit there).
+# Vertical columns only (no slant), no polish.
 module PoissonTau
 
 using MPI, FFTW, LinearAlgebra, Printf, HDF5
@@ -1049,23 +1052,30 @@ end
 
 Block-Jacobi preconditioner (HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D3b): the diagonal blocks Σ_R J_RPᵀ W J_RP + diag(ereg)
 of JᵀWJ + ereg, one n₁ × n₁ block per column P, assembled from the Jacobian coefficients of the evaluated state and
-Cholesky-factored into pr.blk. The rows R that depend on column P are its own and, through the centred differences
-(no self term), those of its four horizontal neighbours: ∂_x of ln P and of the heights, X = ∂_xδz and Y = ∂_yδz in the
-Lorentz terms and, in the vertical balance, R̄_h. Needs NX, ny ≥ 3 (distinct neighbours; tp_setup falls back to
-:fourier). The field-dependent terms that stall the Fourier preconditioner (the slant, B gradients) are exact here.
+Cholesky-factored into pr.blk (`chol_shift!`). The rows R that depend on column P are its own and, through the centred
+differences (no self term), those of its four horizontal neighbours: ∂_x of ln P and of the heights, X = ∂_xδz and
+Y = ∂_yδz in the Lorentz terms and, in the vertical balance, R̄_h. Needs NX, ny ≥ 3 (distinct neighbours; tp_setup
+falls back to :fourier). The field-dependent terms that stall the Fourier preconditioner (the slant, B gradients) are exact here.
+:full: the same level rows, mapped onto the faces of their column R as Jfull! does (r̃_h = s_f,R (R_h,f + R_h,f+1)/2;
+r̃_z = (s_f/Δz_f)_R (Rz_f − (Rz_f/Δz_f) δΔz_f), the δΔz term in P's own rows only), every component weighted by wf:
+the exact diagonal blocks of J̃ᵀWJ̃ + ereg, the per-column s_f and s_f/Δz_f the layer-median Fourier rows lose.
 """
 function colblocks!(pr::TP)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
     size(pr.blk) == (n1, n1, ny, nx) || (pr.blk = zeros(n1, n1, ny, nx))
     size(pr.dlm) == (n1, ny, nx) || (pr.dlm = zeros(n1, ny, nx))
-    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr)
+    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = full(pr)
     Wh = xhalo(par, pr.W); Xxh = xhalo(par, pr.pXx); Xyh = xhalo(par, pr.pXy); zXh = xhalo(par, pr.zX); vdh = xhalo(par, pr.vd)
+    sfh = fu ? xhalo(par, pr.sf) : Wh; frh = fu ? xhalo(par, pr.fr) : Wh       # :full: face scales of the x neighbours
     hf = [pr.dl[node(pr, f)] / 2 for f in 1:n1-1]
+    wh = fu ? vcat(pr.wf, 0.0) : pr.wc                          # weights of the horizontal rows (:full: faces, row n1 zero)
     nfail = Threads.Atomic{Int}(0)
     @cols i j nx ny begin
         Zm = zeros(n1, n1); Zt = zeros(n1, n1)                  # δz = Zm v; ζ = Zt v
         Jx = zeros(n1, n1); Jy = zeros(n1, n1); Jz = zeros(n1, n1 - 1); T = zeros(n1, n1)   # rows stored as columns
         cW = zeros(n1); c1 = zeros(n1); c2 = zeros(n1); cT = zeros(n1); cV = zeros(n1)        # neighbour coefficients
+        cS = zeros(n1); cR = zeros(n1)                                                        # :full: s_f, s_f/Δz_f of R
+        Bc = zeros(n1, n1)                                                                    # the block before chol_shift!
     end begin
         @inbounds begin
             B = @view pr.blk[:, :, j, i]; fill!(B, 0.0)
@@ -1101,7 +1111,17 @@ function colblocks!(pr::TP)
                     end
                 end
             end
-            addgram!(B, Jx, Jy, Jz, pr.wc, pr.wf)
+            if fu                                               # onto the faces, with the δΔz_f term of r̃_z
+                for f in 1:n1-1
+                    s = 0.5 * pr.sf[f, j, i]; r = pr.fr[f, j, i]; q = pr.fq[f, j, i]
+                    for l in 1:n1
+                        Jx[l, f] = s * (Jx[l, f] + Jx[l, f+1]); Jy[l, f] = s * (Jy[l, f] + Jy[l, f+1])
+                        Jz[l, f] = r * (Jz[l, f] - q * (Zm[l, f] - Zm[l, f+1]))
+                    end
+                end
+                for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
+            end
+            addgram!(B, Jx, Jy, Jz, wh, pr.wf)
             # rows of the four neighbours R: their centred differences take column P with weight s. Along x,
             # δR_x = −∂_xδu + (pXx − W) X + pXy-part in R_y, T from zX; along y the same with the roles of x and y swapped
             for nb in 1:4
@@ -1111,9 +1131,11 @@ function colblocks!(pr::TP)
                         if 1 <= ii <= nx
                             cW[m] = pr.W[m, j, ii]; c1[m] = pr.pXx[m, j, ii]; c2[m] = pr.pXy[m, j, ii]
                             cT[m] = pr.zX[m, j, ii]; cV[m] = pr.vd[m, j, ii]
+                            fu && (cS[m] = pr.sf[m, j, ii]; cR[m] = pr.fr[m, j, ii])
                         else
                             h = ii > nx ? 2 : 1
                             cW[m] = Wh[h][m, j]; c1[m] = Xxh[h][m, j]; c2[m] = Xyh[h][m, j]; cT[m] = zXh[h][m, j]; cV[m] = vdh[h][m, j]
+                            fu && (cS[m] = sfh[h][m, j]; cR[m] = frh[h][m, j])
                         end
                     end
                     Ja, Jb = Jx, Jy                             # Ja: the component whose derivative is along the step
@@ -1122,6 +1144,7 @@ function colblocks!(pr::TP)
                     for m in 1:n1
                         cW[m] = pr.W[m, jj, i]; c1[m] = pr.pYy[m, jj, i]; c2[m] = pr.pYx[m, jj, i]
                         cT[m] = pr.zY[m, jj, i]; cV[m] = pr.vd[m, jj, i]
+                        fu && (cS[m] = pr.sf[m, jj, i]; cR[m] = pr.fr[m, jj, i])
                     end
                     Ja, Jb = Jy, Jx
                 end
@@ -1136,13 +1159,22 @@ function colblocks!(pr::TP)
                         Jz[l, f] = hf[f] * (T[l, f] + T[l, f+1]) - vd * (tx * (Jx[l, f] + Jx[l, f+1]) + ty * (Jy[l, f] + Jy[l, f+1]))
                     end
                 end
-                addgram!(B, Jx, Jy, Jz, pr.wc, pr.wf)
+                if fu                                           # R's faces (its δΔz does not involve P)
+                    for f in 1:n1-1
+                        s = 0.5 * cS[f]; r = cR[f]
+                        for l in 1:n1
+                            Jx[l, f] = s * (Jx[l, f] + Jx[l, f+1]); Jy[l, f] = s * (Jy[l, f] + Jy[l, f+1]); Jz[l, f] *= r
+                        end
+                    end
+                    for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
+                end
+                addgram!(B, Jx, Jy, Jz, wh, pr.wf)
             end
             for m in 1:n1
                 pr.dlm[m, j, i] = B[m, m]
                 B[m, m] += pr.ereg[m] + pr.mlm * B[m, m]
             end
-            chol_lower!(B) || (Threads.atomic_add!(nfail, 1))
+            chol_shift!(B, Bc) >= 0 || Threads.atomic_add!(nfail, 1)
         end
     end
     gcount(par, nfail[]) == 0 || error("colblocks!: a column block is not positive definite")
@@ -1181,6 +1213,24 @@ function chol_lower!(B)
         end
     end
     return true
+end
+
+"""
+Cholesky of the lower triangle of B in place (`chol_lower!`), `Bc` scratch of its size. A block that is positive definite
+in exact arithmetic (Gram + ereg) can fail in rounding when its rows span many decades (e.g. s_f/Δz_f of a column with
+a hot top level, no cut); it is then factored with δ diag(B) added, δ = 1e-12, 1e-10, … ≤ 1e-2 (still SPD: only the
+preconditioner changes). Returns 0 (no shift), the δ used, or −1 if none worked.
+"""
+function chol_shift!(B, Bc)
+    n = size(B, 1)
+    @inbounds for b in 1:n, a in b:n; Bc[a, b] = B[a, b]; end
+    chol_lower!(B) && return 0.0
+    for δ in (1e-12, 1e-10, 1e-8, 1e-6, 1e-4, 1e-2)
+        @inbounds for b in 1:n, a in b:n; B[a, b] = Bc[a, b]; end
+        @inbounds for m in 1:n; B[m, m] += δ * Bc[m, m]; end
+        chol_lower!(B) && return δ
+    end
+    return -1.0
 end
 
 """out = (L Lᵀ)⁻¹ r per column, L the factors of `colblocks!`."""
@@ -1397,7 +1447,7 @@ function qualify_stop(pr::TP, par, rhs, δ, ereg0, Φ; precond = :block, kw...)
 end
 
 """Column blocks need distinct x and y neighbours (as tp_setup)."""
-blocks_ok(pr::TP) = pr.par.NX >= 3 && pr.ny >= 3 && !full(pr)      # (:full has no column blocks yet)
+blocks_ok(pr::TP) = pr.par.NX >= 3 && pr.ny >= 3      # (:full too: its qualification decides with ~1/6 the CG)
 
 function qualify_interval(pr::TP, par, rhs, δ, ereg0, Φ; tol = 1e-2, maxit = 400, gn_tol = 1e-3, refine = true,
                           margin = 1e-6, step = 0)
@@ -1518,8 +1568,9 @@ not see a column shift in the Nyquist mode of an even grid dimension (centred di
 value of the slot-1 level, so the two references can end apart by such a shift.
 `balance_model = :full`: Φ = Σ_f wf |r̃_f|², the 3-vector balance on the faces (module header), s_f frozen at the start
 (`face_scales!`) and returned with the weights (`info.weights.sf`, required by and checked with `weights`). Vertical
-columns (slant (0, 0)), precond = :fourier and horiz_weight = 1 only; the stop qualification and the final stationarity
-solve use the Fourier preconditioner (no column blocks); RMS = √(Φ/W) with W = 3 Σ wf per column.
+columns (slant (0, 0)) and horiz_weight = 1 only; every `precond` (column blocks of the face rows, `colblocks!`; :fourier
+recommended for the steps, module header), the stop qualification and the final stationarity solve on the column blocks
+as legacy; RMS = √(Φ/W) with W = 3 Σ wf per column.
 """
 function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = -4.0, max_steps = 60, rtol = 1e-4,
                    n_consec = 3, cg_maxit = 80,
@@ -1532,9 +1583,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    layer_scales = nothing, height_reference = :cut, balance_model = :legacy)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in (:legacy, :full) || H.invalid("solve_tau: balance_model must be :legacy or :full, got :$balance_model")
-    if balance_model == :full                        # first version: vertical columns, Fourier preconditioner, Φ's own weights
+    if balance_model == :full                        # first version: vertical columns, Φ's own weights
         slant == (0.0, 0.0) || H.invalid("solve_tau: balance_model = :full is not implemented for the inclined geometry")
-        precond == :fourier || H.invalid("solve_tau: balance_model = :full needs precond = :fourier, got :$precond")
         horiz_weight == 1 || H.invalid("solve_tau: balance_model = :full is not implemented with horiz_weight ≠ 1")
     end
     height_reference in (:cut, :tau1) || error("solve_tau: height_reference must be :cut or :tau1, got :$height_reference")
