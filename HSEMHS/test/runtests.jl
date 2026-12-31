@@ -51,6 +51,7 @@ include("test_balance_models.jl")
 include("test_beta_consistent.jl")
 include("test_checkpoint.jl")
 include("test_height_auto.jl")
+include("test_reliability.jl")
 include("test_adjoint.jl")
 
 # multi-rank tests: the same checks on 2, 4 and 6 ranks

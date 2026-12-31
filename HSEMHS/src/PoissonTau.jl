@@ -72,6 +72,16 @@
 # mean of δu (`model_bdiag`), not the cross terms with (δr̃, δM̃). Each step logs p1/p50/p99 of ln β/β₀ and w; the end, Φ
 # with β frozen at the returned state and at the start (`beta_check`: the solver lowering w rather than the residual).
 #
+# Reliability (`reliability = :logistic`, hybrid only, τ axis only; else InvalidInput): a fixed multiplier R_f on all rows
+# of a face, Φ = Σ wf s_f² R_f² [(b·r)² + w²|P⊥r|² + ε²(1 − w²)|P⊥G|²], R_f = R_min + (1 − R_min)/(1 + 10^(−p (log10 τ_f −
+# log10 τ_c))), log10 τ_f the mean of the axis values of the face's two levels (`reliability_factors`): constant data of
+# the axis (a layer vector, no derivative terms), set once after the weights (`reliability!`: pr.wf ← wf R², pr.rel = R).
+# Every consumer of wf (Φ, Jbal! rows through `wnorm2`, Aop!, wgrad!, the column blocks, the Fourier layer coefficients,
+# the round-off floor, the RMS normaliser W) then carries R² exactly; the Fourier rows are per layer, so R² scales their
+# coefficients exactly. `model_rows` returns R_f × the rows. info.weights keeps wf without R, with `rel` (R) and `rel_par`
+# (log10 τ_c, p, R_min); reused weights and checkpoints need the same settings. `phi_parts` includes R²; `bands` does not
+# (unweighted residuals). All pressure levels stay unknowns: above τ_c their rows weigh R_min², ereg is unchanged.
+#
 # Height reference (`height_reference`): slot 1 of each column is the height at the cut (:cut) or at the level nearest
 # τ = 1 (:tau1); :auto, the default, is :tau1 without a cut (k_c ≤ 2), :cut otherwise (`resolve_reference`).
 #
@@ -423,6 +433,7 @@ mutable struct TP
     lbf::Array{Float64,3}                           # bup, fixed: ln(2μ₀/(B²)‾_f) per face (Inf where |B̄| ≤ 1e-30 T: β = Inf)
     beta0::Array{Float64,3}                         # bup: β_f of the start (diagnostics, `beta_stats`)
     mad::Array{Float64,3}; med::Array{Float64,3}    # bup: dα/d ln β, de/d ln β per face (`model_maps!`)
+    rel::Vector{Float64}                            # reliability R_f per face (n1 − 1; ones unless `reliability!`; wf carries R²)
 end
 
 """Named scratch array of size `dims` (allocated on first use and reused; contents undefined on entry). Each kernel uses
@@ -791,7 +802,7 @@ the gradient of |rows|²/2 in (r̃, M̃, ln β), since rows = A (r̃, M̃).
 end
 
 """The model rows of one face at the evaluated state (tests, diagnostics): :full r̃ (3), :suppressed v (3),
-:anisotropic (p, α v⊥, e d) (7)."""
+:anisotropic R_f (p, α v⊥, e d) (7; R_f the reliability, 1 unless set)."""
 function model_rows(pr::TP, f, j, i)
     rx = pr.Fx[f, j, i]; ry = pr.Fy[f, j, i]; rz = pr.Fz[f, j, i]
     pr.bal == :full && return [rx, ry, rz]
@@ -799,7 +810,7 @@ function model_rows(pr::TP, f, j, i)
     v = [rx + c * mx, ry + c * my, rz + c * mz]
     pr.bal == :suppressed && return v
     b = [pr.bfx[f, j, i], pr.bfy[f, j, i], pr.bfz[f, j, i]]; p = b' * v; G = [rx - mx, ry - my, rz - mz]
-    return vcat(p, pr.mal[f, j, i] .* (v .- p .* b), pr.mee[f, j, i] .* (G .- (b' * G) .* b))
+    return pr.rel[f] .* vcat(p, pr.mal[f, j, i] .* (v .- p .* b), pr.mee[f, j, i] .* (G .- (b' * G) .* b))
 end
 
 """:full: freeze s_f = Δz_f of the evaluated state (the start) and form r̃ with it."""
@@ -816,7 +827,8 @@ end
 
 """Horizontal (Σ wc (Rx² + Ry²)) and vertical (Σ wf Rz²) parts of Φ at the evaluated state, and the part of the vertical
 one on the first `nface` faces below the cut (where a start's pressure jump at the cut shows), global. Face models:
-Σ wf (F̃x² + F̃y²) and Σ wf F̃z² on the faces (of r̃; for :suppressed and :anisotropic not a split of their Φ)."""
+Σ wf (F̃x² + F̃y²) and Σ wf F̃z² on the faces (of r̃; for :suppressed and :anisotropic not a split of their Φ; with the
+reliability wf includes R²)."""
 function phi_parts(pr::TP; nface = 3)
     h = 0.0; v = 0.0; vt = 0.0; fu = faces(pr)
     @inbounds for i in 1:pr.nx, j in 1:pr.ny
@@ -1795,7 +1807,8 @@ function block_solve!(out, F, r)
     return out
 end
 
-"""Residual summary by band of the axis (log10 τ or log10 m): RMS H̄|R_h| (horizontal) and H̄ R_z/Δz̄ (vertical), ≈ |F|/ρg."""
+"""Residual summary by band of the axis (log10 τ or log10 m): RMS H̄|R_h| (horizontal) and H̄ R_z/Δz̄ (vertical), ≈ |F|/ρg
+(of the level residuals, without the reliability)."""
 function bands(pr::TP, lt, Hb, dzb)
     out = String[]; N = pr.ny * pr.par.NX
     for (lo, hi) in (pr.mass ? ((-9.0, -1.0), (-1.0, 0.0), (0.0, 1.0), (1.0, 2.0), (2.0, 9.0)) :
@@ -1878,7 +1891,7 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
             Dict{Symbol,Array{Float64,3}}(), kc, balance_model, (fm ? ones(n1, ny, nx) : zeros(0, 0, 0)),
             F(), F(), F(), F(), F(), F(), F(), [G() for _ in 1:(mm ? 12 : 0)], G(), G(), G(), G(), G(), G(), G(), G(), G(), G(),
             Float64.((suppress_beta_star, aniso_p, aniso_beta_star, aniso_eps)),
-            beta_update == :consistent, B(), B(), B(), B())
+            beta_update == :consistent, B(), B(), B(), B(), ones(n1 - 1))
     pr.bup && face_lbf!(pr)
     return pr, c
 end
@@ -1889,6 +1902,42 @@ function beta_errors(balance_model, aniso_eps, beta_update)
     beta_update == :consistent && !(balance_model == :anisotropic && aniso_eps > 0) &&
         H.invalid("beta_update = consistent is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
     return nothing
+end
+
+const RELIABILITY = (:none, :logistic)
+
+"""InvalidInput unless `reliability` is :none, or :logistic with the hybrid model on the τ axis (`mass` false) and
+p > 0, 0 < R_min ≤ 1, finite log10 τ_c."""
+function reliability_errors(balance_model, aniso_eps, reliability, mass, ltc, p, rmin)
+    reliability in RELIABILITY || H.invalid("reliability must be :none or :logistic, got :$reliability")
+    reliability == :none && return nothing
+    balance_model == :anisotropic && aniso_eps > 0 ||
+        H.invalid("reliability is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
+    mass && H.invalid("reliability is implemented on the log10 τ axis only (log τ is not the fixed axis of the mass modes)")
+    isfinite(ltc) || H.invalid("reliability_logtau_c must be finite")
+    isfinite(p) && p > 0 || H.invalid("reliability_p must be finite and > 0")
+    0 < rmin <= 1 || H.invalid("reliability_min must be in (0, 1]")
+    return nothing
+end
+
+"""R_f = R_min + (1 − R_min)/(1 + 10^(−p (log10 τ_f − log10 τ_c))) of the faces f = 1 … n1 − 1 below level kc of the axis
+`lt`, log10 τ_f the mean of its two levels (R ≡ 1 exactly for R_min = 1)."""
+reliability_factors(lt, kc, n1, ltc, p, rmin) =
+    [rmin + (1 - rmin) / (1 + exp10(-p * ((lt[kc+f-1] + lt[kc+f]) / 2 - ltc))) for f in 1:n1-1]
+
+"""The reliability `R` (per face) on the rows of the evaluated weights: pr.rel = R, pr.wf ← wf R². Once per solve, after
+the weights are set."""
+function reliability!(pr::TP, R)
+    length(R) == pr.n1 - 1 || error("reliability!: $(length(R)) factors for $(pr.n1 - 1) faces")
+    pr.rel = copy(R); pr.wf = pr.wf .* R .^ 2
+    return pr
+end
+
+"""Log line of the reliability: face log10 τ and R² at the faces nearest a few axis values."""
+function reliability_table(lt, kc, R)
+    lf = [(lt[kc+f-1] + lt[kc+f]) / 2 for f in eachindex(R)]
+    fs = unique([argmin(abs.(lf .- t)) for t in (-8.0, -7.0, -6.0, -5.5, -5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0)])
+    return join([@sprintf("%.2f %.2e", lf[f], R[f]^2) for f in fs], " | ")
 end
 
 """Weights of Φ (wc, wf: H̄² per volume) and the regularisation ereg from the evaluated state of `pr` (in a solve: the
@@ -2080,8 +2129,16 @@ of the solve that made them when recorded (info.weights carries kc, n1, NX, ny).
 nx) size): the weights must carry the frozen face scales `sf` of that size, finite and positive on the faces (part of Φ);
 legacy weights must not. `field` (suppressed, anisotropic): also the frozen b_f (`bfx`, `bfy`, `bfz`, finite) and β_f
 (`beta`, > 0, Inf allowed) of that size, made with the same `beta_update` (`bup`: :consistent; weights without the key
-are :frozen)."""
-function check_weights(w, n1, kc, NX, ny, sf = nothing; field = false, bup = false)
+are :frozen). `rel` = (R = factors, par = [log10 τ_c, p, R_min]) of this solve's reliability (nothing: none): the weights
+must carry the same `rel_par` and `rel`, and none without it."""
+function check_weights(w, n1, kc, NX, ny, sf = nothing; field = false, bup = false, rel = nothing)
+    rp = hasproperty(w, :rel_par) ? w.rel_par : nothing
+    rel === nothing && rp !== nothing && error("solve_tau: weights were made with reliability = logistic $rp; this solve has none")
+    if rel !== nothing
+        rp === nothing && error("solve_tau: weights were made without the reliability; this solve has reliability = logistic $(rel.par)")
+        rp == rel.par || error("solve_tau: weights were made with reliability $rp, this solve has $(rel.par)")
+        hasproperty(w, :rel) && w.rel == rel.R || error("solve_tau: the weights' reliability factors differ from this solve's (axis or cut)")
+    end
     if field
         wb = hasproperty(w, :beta_update) ? w.beta_update : :frozen; sb = bup ? :consistent : :frozen
         wb == sb || error("solve_tau: weights were made with beta_update = :$wb, this solve has :$sb")
@@ -2197,6 +2254,10 @@ module header): β_f from the current ln P at every evaluation, its derivative i
 of the start (geometric face mean), `beta_end` β at the returned state and `beta_update = :consistent`; reused weights
 must have been made with the same beta_update (b_f from them, β again from the current ln P); `info.beta_check` (else
 nothing) compares Φ at the returned state with β frozen there and at the start (`beta_check`).
+`reliability = :logistic` (hybrid only, τ axis; module header): the rows of face f × R_f of the axis
+(`reliability_logtau_c`, `reliability_p`, `reliability_min`), constant data: wf R² in every operator, the RMS
+normaliser W = 3 Σ wf R² per column; `info.weights` keeps wf without R and carries `rel` (R) and `rel_par`; reused weights
+must have the same settings. The start logs R² at a few faces.
 `checkpoint` = (every = N, stop = path, write = f): after every N-th accepted step (N = 0: never) and after an accepted
 step that finds the file `stop` ("" = none; rank 0 tests it, the answer is global) the collective call
 f(state) receives the state to resume from (module header): (step, phi, phi0, lm_mu, nsmall, npred, cg_tol, switch_step,
@@ -2219,10 +2280,12 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
                    layer_scales = nothing, height_reference = :cut, balance_model = :legacy, suppress_beta_star = 0.5,
                    aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen, checkpoint = nothing,
-                   resume = nothing, given_anchor = false)
+                   resume = nothing, given_anchor = false, reliability = :none, reliability_logtau_c = -5.5,
+                   reliability_p = 3.0, reliability_min = 1e-6)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in BALANCE_MODELS || H.invalid("solve_tau: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     beta_errors(balance_model, aniso_eps, beta_update)
+    reliability_errors(balance_model, aniso_eps, reliability, mass, reliability_logtau_c, reliability_p, reliability_min)
     if balance_model != :legacy                      # first version of the face models: vertical columns, Φ's own weights
         slant == (0.0, 0.0) || H.invalid("solve_tau: balance_model = :$balance_model is not implemented for the inclined geometry")
         horiz_weight == 1 || H.invalid("solve_tau: balance_model = :$balance_model is not implemented with horiz_weight ≠ 1")
@@ -2269,10 +2332,13 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         c .= resume.c
     end
     Hb, dzf, Wtot = tp_weights!(pr, g, dx; scales = layer_scales)
+    rl = reliability == :logistic                    # R_f of the axis (constant data), on the rows after the weights
+    rel = rl ? (R = reliability_factors(lt, kc, n1, reliability_logtau_c, reliability_p, reliability_min),
+                par = Float64[reliability_logtau_c, reliability_p, reliability_min]) : nothing
     fu = faces(pr); fu && face_scales!(pr)            # s_f = Δz_f of the start, frozen with the weights
     mm = withM(pr); mm && face_fields!(pr, u)        # b_f, β_f of the start, frozen too (bup: β_f follows u, β₀ kept)
     if weights !== nothing                           # the objective of another solve (same cube, grid and cut)
-        check_weights(weights, n1, kc, NX, ny, fu ? size(pr.sf) : nothing; field = mm, bup = pr.bup)
+        check_weights(weights, n1, kc, NX, ny, fu ? size(pr.sf) : nothing; field = mm, bup = pr.bup, rel = rel)
         pr.wc = copy(weights.wc); pr.wf = copy(weights.wf); pr.ereg = copy(weights.ereg)
         fu && (pr.sf .= weights.sf)
         mm && (pr.bfx .= weights.bfx; pr.bfy .= weights.bfy; pr.bfz .= weights.bfz)
@@ -2283,11 +2349,17 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         pr.wc .*= horiz_weight
         Wtot = (2 * sum(pr.wc) + sum(pr.wf)) * ny * NX
     end
-    fu && (Wtot = 3 * sum(pr.wf) * ny * NX)          # :full: three components on every face
-    wts = (wc = copy(pr.wc), wf = copy(pr.wf), ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
+    wf0 = copy(pr.wf)                                # info.weights: wf without the reliability
+    if rl
+        reliability!(pr, rel.R)
+        logf(@sprintf("reliability: logistic, log10 τ_c %.2f, p %.3g, R_min %.1e; face log10 τ, R²: %s", rel.par..., reliability_table(lt, kc, rel.R)))
+    end
+    fu && (Wtot = 3 * sum(pr.wf) * ny * NX)          # :full: three components on every face (with the reliability: Σ wf R²)
+    wts = (wc = copy(pr.wc), wf = wf0, ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
     fu && (wts = merge(wts, (sf = copy(pr.sf),)))    # :full: the frozen face scales are part of Φ
     mm && (wts = merge(wts, (bfx = copy(pr.bfx), bfy = copy(pr.bfy), bfz = copy(pr.bfz), beta = copy(pr.beta))))
     pr.bup && (wts = merge(wts, (beta = copy(pr.beta0), beta_end = copy(pr.beta0), beta_update = :consistent)))
+    rl && (wts = merge(wts, (rel = copy(rel.R), rel_par = copy(rel.par))))
     k0 = argmin(abs.(lt .- (mass ? 1.5 : 0.0)))              # a level near τ = 1 (mass axis: τ is not on it; log10 m ≈ 1.5)
     zlab = mass ? @sprintf("z(log m=%.2f)", lt[k0]) : "z(τ=1)"; axlab = mass ? "log10 m" : "log10 τ"
     zq() = gquantiles(par, pr.z[k0, :, :], [0.01, 0.5, 0.99]) ./ 1e3

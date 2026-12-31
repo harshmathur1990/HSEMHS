@@ -117,6 +117,8 @@ to `mhs-poisson-z`.
 | `suppress_beta_star` | `0.5` | τ, m | β* of the `suppressed` balance. |
 | `aniso_beta_star`, `aniso_p`, `aniso_eps` | `0.135`, `0.62`, `0.0` | τ, m | β*, p and ε of the `anisotropic` balance. |
 | `beta_update` | `"frozen"` | τ, m | Plasma β of the faces in the `anisotropic` weights. `frozen`: from the start (2μ₀ P̄/(B²)‾ with the arithmetic mean of P of the two levels) and kept fixed. `consistent` (hybrid only: `balance_model = "anisotropic"` with `aniso_eps` > 0; otherwise refused): from the current pressure at every evaluation, 2μ₀ √(P_k P_k+1)/(B²)‾ (the geometric mean; at the start it differs from the frozen value by ln cosh(Δln P/2) in ln β), with its derivative in the Jacobian; the field direction and the face scales stay those of the start. Each step logs the 1/50/99 % quantiles of ln β/β_start and of w, the end Φ with β frozen at the result and at the start. Reusing the weights of a solve (`weights`) needs the same `beta_update`. |
+| `reliability` | `"none"` | τ | Fixed atmospheric reliability of the hybrid balance (`balance_model = "anisotropic"` with `aniso_eps` > 0; refused otherwise and on the mass axis): every row of face f (b·r̃, w P⊥r̃, ε√(1 − w²) P⊥G̃) is multiplied by R_f, Φ = Σ wf s_f² R_f² [(b·r)² + w²\|P⊥r\|² + ε²(1 − w²)\|P⊥G\|²]. `logistic`: R_f = R_min + (1 − R_min)/(1 + 10^(−p (log₁₀ τ_f − log₁₀ τ_c))), log₁₀ τ_f the mean of the input axis values of the face's two levels (τ along the line of sight), computed once: constant data, no derivative terms. Every pressure level stays an unknown; above τ_c its rows weigh R_min². The start logs R² at a few faces. The RMS of the log is √(Φ/W) with W = 3 Σ wf R²; the band summaries (`bands`) are the unweighted residuals, without R. Reusing weights and resuming a checkpoint need the same settings (the weights keep wf without R and carry R as `rel` and the parameters as `rel_par`). Not set: the config hash is unchanged. |
+| `reliability_logtau_c`, `reliability_p`, `reliability_min` | `-5.5`, `3.0`, `1e-6` | τ | log₁₀ τ_c (finite), p (> 0) and R_min (0 < R_min ≤ 1; 1 gives R ≡ 1, the same solve as `none`) of the `logistic` reliability. |
 | `start_file` | `""` | τ, m | Start the solve from an earlier output of these modes for the same cube (same axis to 10⁻⁹, x, y and view; the path as given, like `input.file`), e.g. to rerun with another `logtau_cut` from a converged solution: ln P on every level from the file, so the fixed pressure at the (new) cut is the file's, and the heights at and above the cut from its `z_m` (those below follow from ln P). T and B come from the input as usual; the weights of Φ are formed at this start. Not with the adjoint or tangent (forward only). |
 | `checkpoint_every` | `0` | τ, m | After every this many accepted steps write the checkpoint `<output stem>.ckpt.h5` (0: off). See [Checkpoint, stop and resume](#checkpoint-stop-and-resume). |
 | `resume` | `false` | τ, m | `start_file` is a checkpoint: continue its solve (same objective, step count and damping) instead of starting a new one from its state. |
@@ -131,7 +133,7 @@ of the mode at that state (the same datasets and gauge as the final output, `sto
 valid `start_file`) plus a group `/checkpoint` with what a resume needs: ln P of every level (`lnP`, not rounded through
 `Pgas`), the unknown heights `c` and the heights above the cut relative to it (`zrel`, not gauged), the weights of Φ
 (`wc`, `wf`, `ereg`), the layer scales (`H`, `dz`) and, for the face models, the frozen face data (`sf`, `bfx`, `bfy`,
-`bfz`, `beta`; β of the start with `beta_update = "consistent"`). Attributes `ckpt_*` hold the step, Φ, Φ₀, the damping
+`bfz`, `beta`; β of the start with `beta_update = "consistent"`; with `reliability`, `rel` and `rel_par`). Attributes `ckpt_*` hold the step, Φ, Φ₀, the damping
 μ, the counters of the stop rules, the cut and reference levels, the grid and every `[poisson]` setting
 (`ckpt_opt_*`), with `config_hash` and `wall_time`. The file is written collectively to `<…>.ckpt.h5.tmp` and renamed:
 only the latest checkpoint is kept, always complete. On a 561 × 561 × 251 τ cube (cut at −4, legacy) a checkpoint is
@@ -150,7 +152,7 @@ same Φ and takes the same steps as an uninterrupted run (bitwise on the same ra
 the resumed part only). It is refused (exit 4) when the file is not a checkpoint of this mode, lacks objective data of
 the balance model, or differs from the run in axis, x, y, view, T, B, EOS table, g or a setting of the objective
 (`logtau_cut`/`logm_cut`, `cut_frame`, `balance_model` and its parameters, `beta_update`, `height_reference`,
-`horiz_weight`, `cut_dlnp`, `lnp_bound`, `polish`), or when Φ at the checkpointed state is not the checkpoint's. Other
+`reliability` and its parameters (a checkpoint written before these keys counts as `none`), `horiz_weight`, `cut_dlnp`, `lnp_bound`, `polish`), or when Φ at the checkpointed state is not the checkpoint's. Other
 `[poisson]` settings may differ (logged): they change the solver path, not Φ. Without `resume` a checkpoint is an
 ordinary `start_file`: a new solve from that state with weights formed there.
 

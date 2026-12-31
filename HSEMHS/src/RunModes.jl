@@ -46,7 +46,9 @@ function tau_setup(cfg, tag, mode::Symbol)
                                 lnp_bound = P.lnp_bound, cut_dlnp = P.cut_dlnp, balance_model = Symbol(P.balance_model),
                                 suppress_beta_star = P.suppress_beta_star, aniso_beta_star = P.aniso_beta_star, aniso_p = P.aniso_p, aniso_eps = P.aniso_eps,
                                 beta_update = Symbol(P.beta_update),
-                                height_reference = Symbol(P.height_reference))
+                                height_reference = Symbol(P.height_reference), reliability = Symbol(P.reliability),
+                                reliability_logtau_c = P.reliability_logtau_c, reliability_p = P.reliability_p,
+                                reliability_min = P.reliability_min)
     poisson = mass && gn !== nothing ? PoissonMassOptions(gn) : gn
     logm0(s) = MPI.Comm_rank(MPI.COMM_WORLD) == 0 && (println(@sprintf("[%7.1fs] %s: %s", time() - t0, tag, s)); flush(stdout))
     vw = config_view(cfg)
@@ -109,7 +111,10 @@ stop_path(out) = out * ".stop"
 """[poisson] settings that define Φ: a resume refuses a checkpoint made with other values (the rest only changes the
 solver path and is logged when it differs)."""
 const CKPT_OBJECTIVE = (:logtau_cut, :cut_frame, :balance_model, :suppress_beta_star, :aniso_beta_star, :aniso_p, :aniso_eps,
-                        :beta_update, :height_reference, :horiz_weight, :cut_dlnp, :lnp_bound, :polish)
+                        :beta_update, :height_reference, :horiz_weight, :cut_dlnp, :lnp_bound, :polish, :reliability,
+                        :reliability_logtau_c, :reliability_p, :reliability_min)
+"""[poisson] settings added after the checkpoint format: a checkpoint without their ckpt_opt_* was made with the default."""
+const CKPT_ADDED = (:reliability, :reliability_logtau_c, :reliability_p, :reliability_min)
 ckpt_attr(v) = v isa Symbol ? String(v) : v
 const CKPT_DATA = ("lnP", "c", "zrel", "wc", "wf", "ereg", "H", "dz")
 
@@ -117,7 +122,8 @@ const CKPT_DATA = ("lnP", "c", "zrel", "wc", "wf", "ereg", "H", "dz")
 Checkpoint of the solver state `d` (`PoissonTau.solve_tau` `checkpoint`): the output of the mode at that state (gauged
 as the final output, so a valid start_file), plus /checkpoint: `lnP` (ln P of every level, not rounded through Pgas),
 `c` (slot-1 heights, not gauged), `zrel` (heights above the cut relative to it), the weights `wc`, `wf`, `ereg`, the layer
-scales `H`, `dz` and for the face models `sf`, `bfx`, `bfy`, `bfz`, `beta` (β₀ with beta_update = consistent); attributes
+scales `H`, `dz` and for the face models `sf`, `bfx`, `bfy`, `bfz`, `beta` (β₀ with beta_update = consistent), with the
+reliability `rel` (R_f) and `rel_par` (log10 τ_c, p, R_min); attributes
 ckpt_* (step state, cut level, height reference level, grid, every [poisson] setting as ckpt_opt_*), config_hash,
 wall_time. Written to `path`.tmp, then renamed (rank 0) over `path`: the file at `path` is always a whole checkpoint.
 """
@@ -131,7 +137,7 @@ function write_checkpoint(s, cfg, path, d)
     for k in (:sf, :bfx, :bfy, :bfz, :beta)
         hasproperty(w, k) && push!(slabs, "checkpoint/$k" => xyz_of(getproperty(w, k)))
     end
-    small = Pair{String,Any}["checkpoint/$k" => getproperty(w, k) for k in (:wc, :wf, :ereg, :H, :dz)]
+    small = Pair{String,Any}["checkpoint/$k" => getproperty(w, k) for k in (:wc, :wf, :ereg, :H, :dz, :rel, :rel_par) if hasproperty(w, k)]
     a = Dict{String,Any}("mode" => cfg.run.mode, (s.mass ? "logm_cut" : "logtau_cut") => lt[w.kc],
                          (s.mass ? "logm_cut_frame" : "logtau_cut_frame") => String(o.cut_frame), "phi_start" => d.phi0,
                          "phi_end" => d.phi, "steps" => d.step, "align" => cfg.tau_grid.align, "stop_reason" => String(d.reason),
@@ -167,7 +173,8 @@ function read_checkpoint(s, cfg, path)
         get(a, "mode", "") == cfg.run.mode || invalid("$why is a checkpoint of mode $(get(a, "mode", "?")), this run is $(cfg.run.mode)")
         for k in fieldnames(typeof(o))
             v = ckpt_attr(getfield(o, k)); key = "ckpt_opt_$k"
-            haskey(a, key) || invalid("$why has no attribute $key (not a checkpoint of this version)")
+            haskey(a, key) || k in CKPT_ADDED || invalid("$why has no attribute $key (not a checkpoint of this version)")
+            haskey(a, key) || (a[key] = ckpt_attr(getfield(typeof(o)(), k)))   # an earlier checkpoint: the default
             isequal(a[key], v) && continue
             k in CKPT_OBJECTIVE && invalid("$why was made with poisson.$k = $(a[key]); this run has $v (another objective)")
             k == :max_steps || s.logm("resume: poisson.$k = $v here, $(a[key]) in the checkpoint (solver path only: not the original steps)")
@@ -187,6 +194,8 @@ function read_checkpoint(s, cfg, path)
         fu && (w = merge(w, (sf = rz("checkpoint/sf"),)))
         mm && (w = merge(w, (bfx = rz("checkpoint/bfx"), bfy = rz("checkpoint/bfy"), bfz = rz("checkpoint/bfz"), beta = rz("checkpoint/beta"))))
         a["ckpt_beta_update"] == "consistent" && (w = merge(w, (beta_update = :consistent,)))
+        o.reliability == :logistic && !haskey(f, "checkpoint/rel") && invalid("$why has no objective data /checkpoint/rel (needed by reliability = logistic)")
+        haskey(f, "checkpoint/rel") && (w = merge(w, (rel = read(f["checkpoint/rel"]), rel_par = read(f["checkpoint/rel_par"]))))
         rs = (step = a["ckpt_step"], phi = a["ckpt_phi"], phi0 = a["ckpt_phi0"], lm_mu = a["ckpt_lm_mu"], nsmall = a["ckpt_nsmall"],
               npred = a["ckpt_npred"], cg_tol = a["ckpt_cg_tol"], switch_step = a["ckpt_switch_step"], kref = a["ckpt_kref"],
               c = permutedims(Float64.(f["checkpoint/c"][ir, :]), (2, 1)), zrel = rz("checkpoint/zrel"), weights = w)

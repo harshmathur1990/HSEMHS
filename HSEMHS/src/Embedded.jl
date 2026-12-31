@@ -106,6 +106,10 @@ Base.@kwdef struct PoissonTauOptions
     aniso_eps::Float64 = 0.0
     beta_update::Symbol = :frozen     # face β of the weighted models: :frozen at the start | :consistent (hybrid only)
     height_reference::Symbol = :auto  # :auto (:tau1 without a cut, else :cut; PoissonTau.resolve_reference) | :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
+    reliability::Symbol = :none       # :none | :logistic (hybrid only, τ axis): face rows × R_f of the axis (PoissonTau module header)
+    reliability_logtau_c::Float64 = -5.5
+    reliability_p::Float64 = 3.0
+    reliability_min::Float64 = 1e-6
 end
 
 """
@@ -232,11 +236,12 @@ function option_errors(o::PoissonZOptions, z::AbstractVector)
 end
 
 option_errors(o::PoissonMassOptions, lm::AbstractVector, mu = 1.0; kw...) =
-    option_errors(o.opts, lm, mu; cutname = "logm_cut", axname = "log10 m_LOS", kw...)
+    option_errors(o.opts, lm, mu; cutname = "logm_cut", axname = "log10 m_LOS", mass = true, kw...)
 
-"""`slanted`: the view is the inclined geometry with μ < 1 (`slant` ≠ (0, 0)), which the face balance models refuse."""
+"""`slanted`: the view is the inclined geometry with μ < 1 (`slant` ≠ (0, 0)), which the face balance models refuse;
+`mass`: the axis is log10 m (the reliability is refused there)."""
 function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutname = "logtau_cut", axname = "log10 τ_LOS",
-                       slanted::Bool = false)
+                       slanted::Bool = false, mass::Bool = false)
     e = solver_errors(String[], o)
     push_if!(e, o.cut_frame in (:vertical, :los), "poisson cut_frame must be :vertical or :los, got :$(o.cut_frame)")
     o.cut_frame in (:vertical, :los) || return e
@@ -278,6 +283,15 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
              "beta_update = consistent is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
     push_if!(e, o.height_reference in (:auto, :cut, :tau1), "poisson height_reference must be :auto, :cut or :tau1, got :$(o.height_reference)")
     push_if!(e, o.height_reference != :tau1 || o.polish == 0, "poisson height_reference = :tau1 is not implemented with polish > 0")
+    push_if!(e, o.reliability in (:none, :logistic), "poisson reliability must be :none or :logistic, got :$(o.reliability)")
+    if o.reliability == :logistic
+        push_if!(e, o.balance_model == :anisotropic && o.aniso_eps > 0,
+                 "reliability is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
+        push_if!(e, !mass, "reliability is implemented on the log10 τ axis only (log τ is not the fixed axis of the mass modes)")
+        push_if!(e, isfinite(o.reliability_logtau_c), "poisson reliability_logtau_c must be finite")
+        push_if!(e, isfinite(o.reliability_p) && o.reliability_p > 0, "poisson reliability_p must be finite and > 0")
+        push_if!(e, 0 < o.reliability_min <= 1, "poisson reliability_min must be in (0, 1]")
+    end
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
     kc, n = cut_levels(o, lt, mu)
     push_if!(e, kc >= 2, "$at selects the top level; the cut must leave at least one fixed level above it")
@@ -1021,7 +1035,9 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
                                                         aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps,
                                                         beta_update = o.beta_update, checkpoint = checkpoint, resume = resume,
-                                                        given_anchor = given !== nothing)
+                                                        given_anchor = given !== nothing, reliability = o.reliability,
+                                                        reliability_logtau_c = o.reliability_logtau_c,
+                                                        reliability_p = o.reliability_p, reliability_min = o.reliability_min)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing
