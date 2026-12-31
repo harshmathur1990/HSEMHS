@@ -11,6 +11,7 @@ One example configuration per mode. Run from `HSEMHS/`:
 | `column-hse-logm` | log10 column mass | hydrostatic columns in m: P = g m, z(m), τ(m), aligned on P + B²/2μ₀ |
 | `mhs-poisson-z` | height | column HSE, then the Poisson-type pressure step below `poisson.z_cut_m` (T, B fixed) |
 | `mhs-poisson-ltau` | log10 τ500 | column HSE in τ, then one Gauss–Newton solve for ln P(τ) and the column heights |
+| `mhs-poisson-ltau` (`-nocut.toml`) | log10 τ500 | the same without a cut: every level solved, the no-cut operators, provisional hybrid settings |
 | `mhs-poisson-logm` | log10 column mass | as `mhs-poisson-ltau` on the mass grid, below `poisson.logm_cut` |
 | `full-mhs-z` | height | joint Gauss–Newton solve of P and B on a staggered grid (experimental) |
 

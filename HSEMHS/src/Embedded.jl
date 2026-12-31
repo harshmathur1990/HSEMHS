@@ -110,6 +110,9 @@ Base.@kwdef struct PoissonTauOptions
     reliability_logtau_c::Float64 = -5.5
     reliability_p::Float64 = 3.0
     reliability_min::Float64 = 1e-6
+    vertical_quadrature::Symbol = :auto       # :auto (:simpson4 without a cut on the τ axis, else :trapezoid; PoissonTau.resolve_operator) | :trapezoid | :simpson4
+    horizontal_derivative::Symbol = :auto     # :auto (:common_height without a cut on the τ axis, else :tau_surface) | :tau_surface | :common_height
+    step_control::Symbol = :auto              # :auto (:trust without a cut on the τ axis, else :cap) | :cap | :trust (damping raised when the caps would halve a step)
 end
 
 """
@@ -291,6 +294,16 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
         push_if!(e, isfinite(o.reliability_logtau_c), "poisson reliability_logtau_c must be finite")
         push_if!(e, isfinite(o.reliability_p) && o.reliability_p > 0, "poisson reliability_p must be finite and > 0")
         push_if!(e, 0 < o.reliability_min <= 1, "poisson reliability_min must be in (0, 1]")
+    end
+    push_if!(e, o.vertical_quadrature in (:auto, :trapezoid, :simpson4),
+             "poisson vertical_quadrature must be :auto, :trapezoid or :simpson4, got :$(o.vertical_quadrature)")
+    push_if!(e, o.horizontal_derivative in (:auto, :tau_surface, :common_height),
+             "poisson horizontal_derivative must be :auto, :tau_surface or :common_height, got :$(o.horizontal_derivative)")
+    push_if!(e, o.step_control in (:auto, :cap, :trust), "poisson step_control must be :auto, :cap or :trust, got :$(o.step_control)")
+    if o.vertical_quadrature == :simpson4 || o.horizontal_derivative == :common_height
+        push_if!(e, !mass, "vertical_quadrature = simpson4 and horizontal_derivative = common_height are implemented on the log10 τ axis only")
+        push_if!(e, !slanted, "vertical_quadrature = simpson4 and horizontal_derivative = common_height are not implemented for the inclined geometry with mu < 1")
+        push_if!(e, o.polish == 0, "vertical_quadrature = simpson4 and horizontal_derivative = common_height are not implemented with polish > 0")
     end
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
     kc, n = cut_levels(o, lt, mu)
@@ -1018,6 +1031,12 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
     # :auto resolves to :cut for a recorded solve and with polish (the adjoint, tangent and polish take the cut unknown)
     hr = o.height_reference == :auto && (rec !== nothing || o.polish > 0) ? :cut : PoissonTau.resolve_reference(o.height_reference, kc0)
     st.stats["height_reference"] = String(hr)
+    # the operators likewise: :auto is the legacy pair for a recorded solve and with polish (forward only, `option_errors`)
+    rec === nothing || (o.vertical_quadrature in (:auto, :trapezoid) && o.horizontal_derivative in (:auto, :tau_surface)) ||
+        invalid("vertical_quadrature = simpson4 and horizontal_derivative = common_height are forward only: no record = true")
+    old = rec !== nothing || o.polish > 0
+    vq = o.vertical_quadrature == :auto && old ? :trapezoid : o.vertical_quadrature
+    hd = o.horizontal_derivative == :auto && old ? :tau_surface : o.horizontal_derivative
     st.stats["start"] = resume !== nothing ? "resume" : given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
     u, z, Φ0, Φ, steps, kc, info = PoissonTau.solve_tau(par, ws.eos, ws.g, lt, lT, bx, by, bz, u0, z0,
                                                         ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), max_steps = o.max_steps,
@@ -1037,7 +1056,9 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         beta_update = o.beta_update, checkpoint = checkpoint, resume = resume,
                                                         given_anchor = given !== nothing, reliability = o.reliability,
                                                         reliability_logtau_c = o.reliability_logtau_c,
-                                                        reliability_p = o.reliability_p, reliability_min = o.reliability_min)
+                                                        reliability_p = o.reliability_p, reliability_min = o.reliability_min,
+                                                        vertical_quadrature = vq, horizontal_derivative = hd,
+                                                        step_control = o.step_control == :auto && old ? :cap : o.step_control)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

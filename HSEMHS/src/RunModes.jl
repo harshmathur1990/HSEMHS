@@ -48,7 +48,8 @@ function tau_setup(cfg, tag, mode::Symbol)
                                 beta_update = Symbol(P.beta_update),
                                 height_reference = Symbol(P.height_reference), reliability = Symbol(P.reliability),
                                 reliability_logtau_c = P.reliability_logtau_c, reliability_p = P.reliability_p,
-                                reliability_min = P.reliability_min)
+                                reliability_min = P.reliability_min, vertical_quadrature = Symbol(P.vertical_quadrature),
+                                horizontal_derivative = Symbol(P.horizontal_derivative), step_control = Symbol(P.step_control))
     poisson = mass && gn !== nothing ? PoissonMassOptions(gn) : gn
     logm0(s) = MPI.Comm_rank(MPI.COMM_WORLD) == 0 && (println(@sprintf("[%7.1fs] %s: %s", time() - t0, tag, s)); flush(stdout))
     vw = config_view(cfg)
@@ -112,9 +113,10 @@ stop_path(out) = out * ".stop"
 solver path and is logged when it differs)."""
 const CKPT_OBJECTIVE = (:logtau_cut, :cut_frame, :balance_model, :suppress_beta_star, :aniso_beta_star, :aniso_p, :aniso_eps,
                         :beta_update, :height_reference, :horiz_weight, :cut_dlnp, :lnp_bound, :polish, :reliability,
-                        :reliability_logtau_c, :reliability_p, :reliability_min)
+                        :reliability_logtau_c, :reliability_p, :reliability_min, :vertical_quadrature, :horizontal_derivative)
 """[poisson] settings added after the checkpoint format: a checkpoint without their ckpt_opt_* was made with the default."""
-const CKPT_ADDED = (:reliability, :reliability_logtau_c, :reliability_p, :reliability_min)
+const CKPT_ADDED = (:reliability, :reliability_logtau_c, :reliability_p, :reliability_min, :vertical_quadrature, :horizontal_derivative,
+                    :step_control)
 ckpt_attr(v) = v isa Symbol ? String(v) : v
 const CKPT_DATA = ("lnP", "c", "zrel", "wc", "wf", "ereg", "H", "dz")
 

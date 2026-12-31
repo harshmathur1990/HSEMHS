@@ -1,0 +1,40 @@
+# mhs-poisson-ltau without a cut: ln P on every level (only the top level fixed) and one height per column at log10 τ = 0,
+# with the no-cut operators (vertical_quadrature simpson4, horizontal_derivative common_height, step_control trust: the
+# "auto" choices without a cut) and the provisional engineering settings of the hybrid balance (docs/configuration.md).
+[run]
+mode = "mhs-poisson-ltau"
+output = "out/modes/mhs-poisson-ltau-nocut.h5"
+overwrite = true
+
+[input]
+file = "../IO/tau252/input_m3d_mu1.0.nc"
+
+[physics]
+g = 274.0
+
+[eos]
+table_file = "cache/eos_table_fullz.h5"
+
+[tau_grid]
+align = "ptot"
+
+[poisson]
+logtau_cut = -7.95                # the second level of an axis from −8 in steps of 0.05: no cut (only the top level fixed)
+cut_frame = "los"
+max_steps = 150
+qual_maxit = 3000
+balance_model = "anisotropic"
+aniso_p = 0.62
+aniso_beta_star = 0.135
+aniso_eps = 1.0
+beta_update = "consistent"
+reliability = "logistic"
+reliability_logtau_c = -4.0
+reliability_p = 3.0
+reliability_min = 1e-6
+precond = "fourier"
+checkpoint_every = 5              # long runs: keep the latest state (out/modes/mhs-poisson-ltau-nocut.ckpt.h5)
+# start_file = "out/modes/mhs-poisson-ltau.h5"   # recommended: a converged solution with the cut at −4 of the same cube
+# vertical_quadrature = "auto"    # auto | trapezoid | simpson4
+# horizontal_derivative = "auto"  # auto | tau_surface | common_height
+# step_control = "auto"           # auto | cap | trust

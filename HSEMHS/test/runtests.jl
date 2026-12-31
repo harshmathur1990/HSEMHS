@@ -52,6 +52,7 @@ include("test_beta_consistent.jl")
 include("test_checkpoint.jl")
 include("test_height_auto.jl")
 include("test_reliability.jl")
+include("test_nocut_operators.jl")
 include("test_adjoint.jl")
 
 # multi-rank tests: the same checks on 2, 4 and 6 ranks
@@ -89,6 +90,13 @@ include("test_adjoint.jl")
             ok = MPI.mpiexec() do exe
                 success(pipeline(`$exe -n $n $(Base.julia_cmd()) --project=$proj -t 2 $escript`;
                                  stdout = stdout, stderr = stderr))
+            end
+            @test ok
+        end
+        nscript = joinpath(@__DIR__, "mpi", "mpi_nocut.jl")             # the no-cut operators: slab halos against one rank
+        for n in (2, 3, 4)
+            ok = MPI.mpiexec() do exe
+                success(pipeline(`$exe -n $n $(Base.julia_cmd()) --project=$proj -t 2 $nscript`; stdout = stdout, stderr = stderr))
             end
             @test ok
         end

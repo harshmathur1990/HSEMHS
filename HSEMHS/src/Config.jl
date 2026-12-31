@@ -138,6 +138,9 @@ const CONFIG_SCHEMA = [
         "reliability_logtau_c" => -5.5,
         "reliability_p" => 3.0,
         "reliability_min" => 1e-6,
+        "vertical_quadrature" => "auto",   # ltau: auto (simpson4 without a cut, else trapezoid) | trapezoid | simpson4 (heights and vertical rows on 4 Simpson substeps)
+        "horizontal_derivative" => "auto", # ltau: auto (common_height without a cut, else tau_surface) | tau_surface | common_height (Cartesian ∂x, ∂y at the node's height)
+        "step_control" => "auto",      # ltau: auto (trust without a cut, else cap) | cap (scale a step over du_cap, dc_cap) | trust (raise the damping when the caps would scale it below one half)
         "start_file" => "",            # ltau/logm: start from an earlier output of the same cube (ln P on every level incl. the cut, heights)
         "checkpoint_every" => 0,       # ltau/logm: write <output stem>.ckpt.h5 after every N-th accepted step (0: off)
         "resume" => false,             # ltau/logm: start_file is a checkpoint: continue its solve (same Φ, step count, μ)
@@ -283,7 +286,7 @@ load_config(path::AbstractString) = parse_config(read(path, String); path = path
 const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp",
                                                 "balance_model", "suppress_beta_star", "aniso_beta_star", "aniso_p", "aniso_eps", "beta_update", "height_reference", "start_file",
                                                 "checkpoint_every", "resume", "reliability", "reliability_logtau_c", "reliability_p",
-                                                "reliability_min"]),
+                                                "reliability_min", "vertical_quadrature", "horizontal_derivative", "step_control"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
 
 """Values hashed like the default (skipped): "cut" was the default of height_reference before "auto", so configs that set

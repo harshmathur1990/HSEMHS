@@ -80,7 +80,49 @@
 # the round-off floor, the RMS normaliser W) then carries R² exactly; the Fourier rows are per layer, so R² scales their
 # coefficients exactly. `model_rows` returns R_f × the rows. info.weights keeps wf without R, with `rel` (R) and `rel_par`
 # (log10 τ_c, p, R_min); reused weights and checkpoints need the same settings. `phi_parts` includes R²; `bands` does not
-# (unweighted residuals). All pressure levels stay unknowns: above τ_c their rows weigh R_min², ereg is unchanged.
+# (unweighted residuals). All pressure levels stay unknowns: above τ_c their rows weigh R_min²; the step regularisation of
+# each ln P level is divided by its R² (`level_r2`; not part of Φ: the minimiser is unchanged; info.weights keeps ereg
+# without it): without that, the unreliable levels that reliable rows of neighbouring columns reach through the common
+# heights took steps of tens in ln P, weakly determined and nonlinear, and the no-cut solve did not converge.
+#
+# Vertical quadrature (`vertical_quadrature`): :trapezoid is the rule above, Δz_f = (h/2)(a_k + a_k+1) and the trapezoid
+# of W a in Rz_f (h = Δ ln τ). :simpson4 (`simpson4!`, `simpson4_rows!`) integrates each interval on 4 substeps
+# s_q = ln τ_k + θ_q h, θ_q = q/4, with the composite Simpson weights w_q = h (1, 4, 2, 4, 1)/12 and ln T, ln P linear in
+# ln τ inside the interval (the end points are the level states, the 3 interior ones call the table): Δz_f = Σ w_q a_q
+# (a = μτ/χ > 0 at every substep: the heights decrease strictly), and the vertical row on the same substeps and weights,
+# Rz_f = Δu − Σ w_q W_q a_q, W_q = g ρ/P(q) − ℓ_q with ℓ = e^−u L_z linear in ln τ between the two levels. Jacobian: δa_q =
+# −aχ_q δu_q, δu_q = (1 − θ) δu_k + θ δu_k+1, so δΔz_f = −(hqa δu_k + hqb δu_k+1) and δRz_f = δu_k+1 − δu_k − (rqa δu_k +
+# rqb δu_k+1) + lqa e_k δL_z,k + lqb e_k+1 δL_z,k+1 with per-face coefficients of `evaluate!` (hqa = Σ w (1 − θ) aχ, lqa =
+# Σ w (1 − θ) a, rqa = Σ w (1 − θ) [a g q (dr − 1) − W aχ + a ℓ_k], the θ twins): exact in Jop!, JTop!, the column blocks,
+# and as layer medians in the Fourier rows. The column HSE start (`hse_tau!`) keeps its adaptive integrator; the solve
+# rebuilds the heights from its ln P with the rule of the solve.
+#
+# Horizontal derivative (`horizontal_derivative`): :tau_surface is the chain-rule derivative along the τ surfaces above.
+# :common_height (`common_height!`) differentiates at common geometrical heights: for node (k; j, i) at z = z_k,j,i each
+# neighbour column n (i ± 1, j ± 1; periodic, x halos across ranks) is interpolated at z in its own monotonic height
+# profile (all levels; bracket a with z_n[a] ≥ z ≥ z_n[a+1]) by the cubic Hermite rule in z with the slopes
+# m_k = (f_k+1 − f_k−1)/(z_k+1 − z_k−1) (`herm3`; f = ln P and the field components), D_x f = (f_E(z) − f_W(z))/(2dx), D_y
+# alike; a height above n's top or below its
+# bottom holds n's end value with zero height derivative (as the camera-ray sampler; counted, "neighbour heights outside"
+# in the log). R_x = −D_x ln P + e^−u L_x, the Cartesian balance (no W ∂x z term); J = (D_y B_z − ∂_z B_y, ∂_z B_x − D_x B_z,
+# D_x B_y − D_y B_x)/μ₀ with ∂_z along the column, L = J × B, on the nodes; the face models take R̄x as r_x (no z̄ q_f
+# term). Jacobian: δf_n(z) = Σ cf δ ln P_n[l] + Σ cz δz_n[l] + s δz over the four levels l of the stencil (levels at and
+# above the cut move with it, `chnode`), s = df_n/dz at z (0 outside), so both columns' heights and ln P enter
+# (`ch_jvp!`, `herm3` evaluated again from the state); the adjoint gathers the neighbours' terms column by column in a
+# fixed order (`ch_jt!`: the same
+# sums on any thread count or decomposition); the column blocks hold the node's own terms and the neighbours' rows through
+# their brackets in the column (`ch_own`, `ch_nbrows!`); the Fourier rows take −∂_x(δu − s̄ δz) with s̄ the layer median of
+# the four slopes in place of −W. The Hermite rule is C¹ in every input, so Φ has a continuous gradient where a node
+# height crosses a neighbour level (with linear interpolation it jumps there, and on the Bifrost cube the Gauss–Newton
+# steps stalled at such kinks: the one-sided gradient disagreed with differences of Φ by a factor 2–3).
+# `:auto` (both; the default of the drivers): the new operators without a cut (k_c ≤ 2) on the τ axis with vertical
+# columns, the old ones otherwise (bit-identical); the new ones are refused on the mass axis, in the inclined geometry
+# and with polish, and :auto takes the old ones for a recorded solve (forward only).
+#
+# Step control (`step_control`): :cap scales a step over du_cap or dc_cap as a whole (before); :trust takes a step the caps
+# would scale below cap_frac as outside the trust region and solves it again with μ raised (×4, from 1), as
+# damping = :marquardt does, with the damping μ D of damping = :reg (D the shape of ereg, with the reliability 1/R² per
+# level); :auto is :trust without a cut on the τ axis, :cap otherwise.
 #
 # Height reference (`height_reference`): slot 1 of each column is the height at the cut (:cut) or at the level nearest
 # τ = 1 (:tau1); :auto, the default, is :tau1 without a cut (k_c ≤ 2), :cut otherwise (`resolve_reference`).
@@ -434,6 +476,13 @@ mutable struct TP
     beta0::Array{Float64,3}                         # bup: β_f of the start (diagnostics, `beta_stats`)
     mad::Array{Float64,3}; med::Array{Float64,3}    # bup: dα/d ln β, de/d ln β per face (`model_maps!`)
     rel::Vector{Float64}                            # reliability R_f per face (n1 − 1; ones unless `reliability!`; wf carries R²)
+    sq::Bool                                        # vertical_quadrature = :simpson4 (else the trapezoid; `simpson4!`)
+    hqa::Array{Float64,3}; hqb::Array{Float64,3}    # sq, per face: δΔz_f = −(hqa δu_k + hqb δu_k+1)
+    rqa::Array{Float64,3}; rqb::Array{Float64,3}    # sq, per face: δRz_f = δu_k+1 − δu_k − (rqa δu_k + rqb δu_k+1) + …
+    lqa::Array{Float64,3}; lqb::Array{Float64,3}    # sq, per face: … + lqa e_k δL_z,k + lqb e_k+1 δL_z,k+1 (∫ a weights)
+    ch::Bool                                        # horizontal_derivative = :common_height (`common_height!`)
+    chk::Vector{Array{Float64,3}}                   # ch, per node and neighbour E, W, N, S: bracket level a (an integer; 0 above, nt below)
+    nout::Vector{Int}                               # ch: global counts of neighbour heights above the top, below the bottom
 end
 
 """Named scratch array of size `dims` (allocated on first use and reused; contents undefined on entry). Each kernel uses
@@ -528,8 +577,9 @@ bad = the global number of cells whose state is outside the table (Φ = Inf then
 and ∂ln χ/∂ln P are those of the table interpolant (`state_d`)."""
 function evaluate!(pr::TP, u, c)
     nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx
-    bad = Threads.Atomic{Int}(0); g = pr.g
+    bad = Threads.Atomic{Int}(0); g = pr.g; sq = pr.sq; chd = pr.ch
     ρu = buf(pr, :ev_ru, n1, ny, nx)
+    sw = simpson_bufs(pr)                                          # sq: Δz_f and the parts of the rows (else empty)
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1
@@ -540,14 +590,15 @@ function evaluate!(pr::TP, u, c)
                 pr.q[m, j, i] = exp(r - lp); ρu[m, j, i] = dr
                 a = pr.mu * exp(pr.lτ[k] - c0); pr.a[m, j, i] = a; pr.aχ[m, j, i] = a * dc
             end
+            sq && (simpson4!(pr, u, ρu, sw, j, i) || Threads.atomic_add!(bad, 1))
             pr.z[pr.kref, j, i] = c[j, i]                 # down from the reference level, up from it to the cut
             for m in href(pr):n1-1
                 k = node(pr, m)
-                pr.z[k+1, j, i] = pr.z[k, j, i] - pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i])
+                pr.z[k+1, j, i] = pr.z[k, j, i] - (sq ? sw[1][m, j, i] : pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i]))
             end
             for m in href(pr)-1:-1:1
                 k = node(pr, m)
-                pr.z[k, j, i] = pr.z[k+1, j, i] + pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i])
+                pr.z[k, j, i] = pr.z[k+1, j, i] + (sq ? sw[1][m, j, i] : pr.dl[k] / 2 * (pr.a[m, j, i] + pr.a[m+1, j, i]))
             end
             for k in 1:kc-1
                 pr.z[k, j, i] = pr.z[kc, j, i] + pr.zrel[k, j, i]
@@ -555,6 +606,7 @@ function evaluate!(pr::TP, u, c)
         end
     end
     nbad = gcount(pr.par, bad[]); nbad > 0 && return Inf, nbad
+    chd && return evaluate_ch!(pr, u, ρu, sw)
     Bxz, Byz, Bzz, zxf, zyf = lorentz_tau!(pr)
     tx = pr.tx; ty = pr.ty; sl = inclined(pr); mm = withM(pr); mk = pr.mk
     @cols i j nx ny begin
@@ -577,7 +629,7 @@ function evaluate!(pr::TP, u, c)
             end
             pr.px[m, j, i] = e * (Lζ[1] + sx * nζ); pr.pXx[m, j, i] = e * (LX[1] + sx * nX); pr.pYx[m, j, i] = e * (LY[1] + sx * nY)
             pr.py[m, j, i] = e * (Lζ[2] + sy * nζ); pr.pXy[m, j, i] = e * (LX[2] + sy * nX); pr.pYy[m, j, i] = e * (LY[2] + sy * nY)
-            ea = e * pr.a[m, j, i]
+            ea = sq ? e : e * pr.a[m, j, i]                # sq: the ∫ a weights of the face (lqa, lqb) carry a
             pr.zζ[m, j, i] = ea * nζ; pr.zX[m, j, i] = ea * nX; pr.zY[m, j, i] = ea * nY
             pr.zden[m, j, i] = k < nt ? pr.z[k-1, j, i] - pr.z[k+1, j, i] : pr.z[nt-1, j, i] - pr.z[nt, j, i]
             if mm                                                  # M = eL: the pure Lorentz coefficients and e L
@@ -604,11 +656,7 @@ function evaluate!(pr::TP, u, c)
                 pr.lx[m, j, i] = -zx[m, j, i] * dW - pr.Lx[k, j, i] * e
                 pr.ly[m, j, i] = -zy[m, j, i] * dW - pr.Ly[k, j, i] * e
             end
-            for f in 1:n1-1
-                k = node(pr, f)
-                pr.Rz[f, j, i] = u[k+1, j, i] - u[k, j, i] -
-                                 pr.dl[k] / 2 * (pr.W[f, j, i] * pr.a[f, j, i] + pr.W[f+1, j, i] * pr.a[f+1, j, i])
-            end
+            sq ? simpson4_rows!(pr, u, sw, j, i) : vertical_rows!(pr, u, j, i)
             if vertical(pr)
                 for f in 1:n1-1
                     k = node(pr, f)
@@ -625,6 +673,260 @@ function evaluate!(pr::TP, u, c)
     return phi(pr), 0
 end
 
+"""Rz_f = Δu − ∫ W a d ln τ of each face of column (j, i) by the trapezoid (W, a at the levels)."""
+@inline function vertical_rows!(pr::TP, u, j, i)
+    @inbounds for f in 1:pr.n1-1
+        k = node(pr, f)
+        pr.Rz[f, j, i] = u[k+1, j, i] - u[k, j, i] - pr.dl[k] / 2 * (pr.W[f, j, i] * pr.a[f, j, i] + pr.W[f+1, j, i] * pr.a[f+1, j, i])
+    end
+    return nothing
+end
+
+const SIMPSON4 = (1.0, 4.0, 2.0, 4.0, 1.0) ./ 12        # composite Simpson on 4 substeps, × the interval length h
+
+"""Buffers of `simpson4!` (Δz_f, ∫ g ρ/P a, the two row parts, the three aχ moments), each (n1, ny, nx) with sq, empty
+otherwise (taken before the threaded loops: `buf` is not thread-safe on first use)."""
+function simpson_bufs(pr::TP)
+    d = pr.sq ? (pr.n1, pr.ny, pr.nx) : (0, 0, 0)
+    return (buf(pr, :sq_dz, d...), buf(pr, :sq_ig, d...), buf(pr, :sq_pa, d...), buf(pr, :sq_pb, d...), buf(pr, :sq_caa, d...),
+            buf(pr, :sq_cab, d...), buf(pr, :sq_cbb, d...))
+end
+
+"""
+sq, column (j, i) (`evaluate!`, after the level states): per face f (levels k, k + 1, h = Δ ln τ) the composite Simpson
+rule on 4 substeps s_q = ln τ_k + θ_q h, θ_q = q/4, weights h (1, 4, 2, 4, 1)/12, with ln T and ln P linear in ln τ
+inside the interval (the end points are the level states): Δz_f = Σ w_q a_q (a = μτ/χ > 0 at every substep, so the
+heights decrease strictly) into `sdz`, and the coefficients of δΔz_f = −(hqa δu_k + hqb δu_k+1), hqa = Σ w (1 − θ) aχ,
+hqb = Σ w θ aχ (δa_q = −aχ_q δu_q, δu_q = (1 − θ) δu_k + θ δu_k+1); the parts of the vertical row that do not need the
+Lorentz force, for `simpson4_rows!`: ∫ g ρ/P a, Σ w (1 − θ) [a g q (dr − 1) − g q aχ] and its θ twin, Σ w (1 − θ)² aχ,
+Σ w (1 − θ) θ aχ, Σ w θ² aχ, and lqa = Σ w (1 − θ) a, lqb = Σ w θ a. False if a substep state is outside the table.
+"""
+@inline function simpson4!(pr::TP, u, ρu, sw, j, i)
+    g = pr.g; tab = pr.tab; ok = true; sdz, Ig, Pa, Pb, Caa, Cab, Cbb = sw
+    @inbounds for f in 1:pr.n1-1
+        k = node(pr, f); h = pr.dl[k]; lT0 = pr.lT[k, j, i]; lT1 = pr.lT[k+1, j, i]; u0 = u[k, j, i]; u1 = u[k+1, j, i]
+        dz = 0.0; ig = 0.0; pa = 0.0; pb = 0.0; caa = 0.0; cab = 0.0; cbb = 0.0; ea = 0.0; eb = 0.0
+        for s in 0:4
+            θ = s / 4; w = h * SIMPSON4[s+1]
+            if s == 0 || s == 4
+                m = s == 0 ? f : f + 1
+                qq = pr.q[m, j, i]; dr = ρu[m, j, i]; a = pr.a[m, j, i]; ax = pr.aχ[m, j, i]
+            else
+                lp = u0 + θ * (u1 - u0)
+                r, _, c0, _, dr, _, _, _, dc, _ = H.state_d(tab, lT0 + θ * (lT1 - lT0), lp)
+                pr.mass && (c0 = r; dc = dr)
+                isfinite(r + c0 + dr + dc) || (ok = false; r = 0.0; dr = 1.0; c0 = dc = 0.0)
+                qq = exp(r - lp); a = pr.mu * exp(pr.lτ[k] + θ * h - c0); ax = a * dc
+            end
+            gq = g * qq; t1 = a * gq * (dr - 1) - gq * ax
+            dz += w * a; ig += w * gq * a
+            pa += w * (1 - θ) * t1; pb += w * θ * t1
+            caa += w * (1 - θ)^2 * ax; cab += w * (1 - θ) * θ * ax; cbb += w * θ^2 * ax
+            ea += w * (1 - θ) * a; eb += w * θ * a
+        end
+        sdz[f, j, i] = dz; Ig[f, j, i] = ig; Pa[f, j, i] = pa; Pb[f, j, i] = pb
+        Caa[f, j, i] = caa; Cab[f, j, i] = cab; Cbb[f, j, i] = cbb
+        pr.hqa[f, j, i] = caa + cab; pr.hqb[f, j, i] = cab + cbb; pr.lqa[f, j, i] = ea; pr.lqb[f, j, i] = eb
+    end
+    f = pr.n1; pr.hqa[f, j, i] = pr.hqb[f, j, i] = pr.lqa[f, j, i] = pr.lqb[f, j, i] = 0.0
+    return ok
+end
+
+"""
+sq, column (j, i), after the Lorentz force: the vertical rows on the substeps of `simpson4!`, W_q = g ρ/P(q) − ℓ_q with
+ℓ = e^−u L_z linear in ln τ between the levels (ℓ_q = (1 − θ) ℓ_k + θ ℓ_k+1): Rz_f = Δu − Σ w_q W_q a_q = Δu − ∫ g ρ/P a +
+lqa ℓ_k + lqb ℓ_k+1, and δRz_f = δu_k+1 − δu_k − (rqa δu_k + rqb δu_k+1) + lqa e_k δL_z,k + lqb e_k+1 δL_z,k+1 with
+rqa = Σ w (1 − θ) [a g q (dr − 1) − W aχ + a ℓ_k], rqb its θ twin with ℓ_k+1 (δℓ = −ℓ δu + e δL_z).
+"""
+@inline function simpson4_rows!(pr::TP, u, sw, j, i)
+    _, Ig, Pa, Pb, Caa, Cab, Cbb = sw
+    @inbounds for f in 1:pr.n1-1
+        k = node(pr, f)
+        l0 = pr.Lz[k, j, i] * exp(-u[k, j, i]); l1 = pr.Lz[k+1, j, i] * exp(-u[k+1, j, i])
+        ea = pr.lqa[f, j, i]; eb = pr.lqb[f, j, i]
+        pr.Rz[f, j, i] = u[k+1, j, i] - u[k, j, i] - Ig[f, j, i] + ea * l0 + eb * l1
+        pr.rqa[f, j, i] = Pa[f, j, i] + Caa[f, j, i] * l0 + Cab[f, j, i] * l1 + ea * l0
+        pr.rqb[f, j, i] = Pb[f, j, i] + Cab[f, j, i] * l0 + Cbb[f, j, i] * l1 + eb * l1
+    end
+    f = pr.n1; pr.rqa[f, j, i] = pr.rqb[f, j, i] = 0.0
+    return nothing
+end
+
+"""
+ch, the rest of `evaluate!` after the heights (`ρu`, `sw` its level and Simpson buffers): the horizontal residuals and the
+Lorentz force at common heights (`common_height!`), W, the vertical rows (`simpson4_rows!` or the trapezoid), lx, ly =
+−e^−u L_x, −e^−u L_y (the δu terms of R_x, R_y), ζ's denominators, withM e L; then the face rows (z̄ = 0) and β.
+"""
+function evaluate_ch!(pr::TP, u, ρu, sw)
+    n1, nt, ny, nx = pr.n1, pr.nt, pr.ny, pr.nx; g = pr.g; mm = withM(pr); mk = pr.mk; sq = pr.sq
+    common_height!(pr, u)
+    @cols i j nx ny begin
+        @inbounds begin
+            for m in 1:n1
+                k = node(pr, m); e = exp(-u[k, j, i]); q = pr.q[m, j, i]; a = pr.a[m, j, i]; Ln = pr.Lz[k, j, i]
+                W = g * q - Ln * e
+                dW = g * q * (ρu[m, j, i] - 1) + Ln * e
+                pr.W[m, j, i] = W; pr.dw[m, j, i] = dW * a - W * pr.aχ[m, j, i]
+                pr.lx[m, j, i] = -pr.Lx[k, j, i] * e; pr.ly[m, j, i] = -pr.Ly[k, j, i] * e
+                pr.zden[m, j, i] = k < nt ? pr.z[k-1, j, i] - pr.z[k+1, j, i] : pr.z[nt-1, j, i] - pr.z[nt, j, i]
+                if mm
+                    mk[10][m, j, i] = e * pr.Lx[k, j, i]; mk[11][m, j, i] = e * pr.Ly[k, j, i]; mk[12][m, j, i] = e * pr.Lz[k, j, i]
+                end
+            end
+            sq ? simpson4_rows!(pr, u, sw, j, i) : vertical_rows!(pr, u, j, i)
+        end
+    end
+    faces(pr) && face_residuals!(pr)
+    pr.bup && beta_update!(pr, u)
+    return phi(pr), 0
+end
+
+"""Value of neighbour `d` (1 E = i + 1, 2 W = i − 1, 3 N = j + 1, 4 S = j − 1; 0 the column (j, i) itself) of column (j, i)
+at index k of A (k, j, i); `h` (k, j, 2) its x halos (plane 1 left of i = 1, plane 2 right of i = nx), y periodic."""
+@inline nbv(A, h, k, j, i, d, nx, ny) =
+    @inbounds d == 1 ? (i == nx ? h[k, j, 2] : A[k, j, i+1]) : d == 2 ? (i == 1 ? h[k, j, 1] : A[k, j, i-1]) :
+              d == 3 ? A[k, j == ny ? 1 : j + 1, i] : d == 4 ? A[k, j == 1 ? ny : j - 1, i] : A[k, j, i]
+
+"""The x halos of A (k, j, i) into `h` (k, j, 2) (`xhalo` with `tags`: no allocation on one rank)."""
+halo2!(h, par, A, tags) = copy_halo!(h, xhalo(par, A; tags = tags)...)
+function copy_halo!(h, l, r)
+    @inbounds for j in axes(h, 2), k in axes(h, 1)
+        h[k, j, 1] = l[k, j]; h[k, j, 2] = r[k, j]
+    end
+    return h
+end
+
+"""Node of level k for the profile of a neighbour column in the Jacobian: levels at and above the cut move with it (δz =
+δz of node 1) and have no ln P unknown (node 1 has δu = 0)."""
+@inline chnode(k, kc) = max(k - kc + 1, 1)
+
+"""ch: bracket a of height zz in the profile of neighbour d of column (j, i): the largest a ≤ nt − 1 with z_n[a] ≥ zz,
+searched down from `kp` (the bracket of the node above); 0 above the top, nt below the bottom."""
+@inline function chbracket(Z, Zh, zz, kp, j, i, d, nx, ny, nt)
+    zz > nbv(Z, Zh, 1, j, i, d, nx, ny) && return 0
+    zz < nbv(Z, Zh, nt, j, i, d, nx, ny) && return nt
+    kk = max(kp, 1)
+    while kk < nt - 1 && nbv(Z, Zh, kk + 1, j, i, d, nx, ny) >= zz
+        kk += 1
+    end
+    return kk
+end
+
+"""
+ch: the cubic Hermite interpolation in z of neighbour d of column (j, i) (d = 0: the column itself) at height zz, bracket
+a (`chbracket`), for ln P (U) and two field components (P, Q). On [z_a, z_a+1], t = (zz − z_a)/h, h = z_a+1 − z_a:
+f = h00 f_a + h01 f_a+1 + h (h10 m_a + h11 m_a+1) with the slopes m_k = (f_k+1 − f_k−1)/(z_k+1 − z_k−1) (one-sided at the
+profile ends): C¹ in z and in every input (the bracket changes where t = 0 or 1, where f, its slope and its derivatives
+agree on both sides). Returns (levels l1 … l4 = max(a − 1, 1), a, a + 1, min(a + 2, nt); the values of U, P, Q at zz;
+their slopes d/dz at zz; cf, the coefficients of δU at l1 … l4; czu, czp, czq, those of δz at l1 … l4), so that δf(zz) =
+Σ cf δf_l (U only; P, Q are fixed) + Σ cz δz_l + s δzz (Σ cf = 1, Σ cz = −s). Outside (a = 0 above the top, nt below the
+bottom) the end value, no height derivative.
+"""
+@inline function herm3(Z, Zh, U, Uh, P, Ph, Q, Qh, zz, a, nt, j, i, d, nx, ny)
+    @inbounds begin
+        if a == 0 || a == nt
+            ke = a == 0 ? 1 : nt; z0 = (0.0, 0.0, 0.0, 0.0)
+            return ((ke, ke, ke, ke), (nbv(U, Uh, ke, j, i, d, nx, ny), nbv(P, Ph, ke, j, i, d, nx, ny), nbv(Q, Qh, ke, j, i, d, nx, ny)),
+                    (0.0, 0.0, 0.0), (0.0, 1.0, 0.0, 0.0), z0, z0, z0)
+        end
+        b = a + 1; qa = max(a - 1, 1); pb = min(b + 1, nt)
+        z1 = nbv(Z, Zh, qa, j, i, d, nx, ny); z2 = nbv(Z, Zh, a, j, i, d, nx, ny)
+        z3 = nbv(Z, Zh, b, j, i, d, nx, ny); z4 = nbv(Z, Zh, pb, j, i, d, nx, ny)
+        h = z3 - z2; t = (zz - z2) / h; Da = z3 - z1; Db = z4 - z2
+        t2 = t * t; t3 = t2 * t
+        h00 = 2t3 - 3t2 + 1; h01 = -2t3 + 3t2; h10 = t3 - 2t2 + t; h11 = t3 - t2
+        g01 = 6t - 6t2; g10 = 3t2 - 4t + 1; g11 = 3t2 - 2t
+        function fld(F, Fh)
+            f1 = nbv(F, Fh, qa, j, i, d, nx, ny); f2 = nbv(F, Fh, a, j, i, d, nx, ny)
+            f3 = nbv(F, Fh, b, j, i, d, nx, ny); f4 = nbv(F, Fh, pb, j, i, d, nx, ny)
+            ma = (f3 - f1) / Da; mb = (f4 - f2) / Db; X = h10 * ma + h11 * mb
+            s = (f3 - f2) * g01 / h + g10 * ma + g11 * mb
+            return h00 * f2 + h01 * f3 + h * X, s,
+                   (h * h10 * ma / Da, s * (t - 1) - X + h * h11 * mb / Db, -s * t + X - h * h10 * ma / Da, -h * h11 * mb / Db)
+        end
+        vu, su, czu = fld(U, Uh); vp, sp, czp = fld(P, Ph); vq, sq_, czq = fld(Q, Qh)
+        return ((qa, a, b, pb), (vu, vp, vq), (su, sp, sq_), (-h * h10 / Da, h00 - h * h11 / Db, h01 + h * h10 / Da, h * h11 / Db),
+                czu, czp, czq)
+    end
+end
+
+"""
+ch: Cartesian horizontal derivatives at common geometrical heights (module header). For node (k; j, i) at z = z_k,j,i and
+each neighbour column n (E = i + 1, W = i − 1, N = j + 1, S = j − 1; periodic, x halos across ranks) the bracket of z in
+n's own height profile (all levels, decreasing) and n's ln P and field there by the cubic Hermite interpolation in z
+(`herm3`); a height above n's top or below its bottom holds n's end value with zero height derivative (as the camera-ray
+sampler; counted in `nout`). Then D_x f = (f_E(z) − f_W(z))/(2dx), D_y alike, ∂_z along the column (`dzcol!`), J =
+(D_y B_z − ∂_z B_y, ∂_z B_x − D_x B_z, D_x B_y − D_y B_x)/μ₀, L = J × B and R_x = −D_x ln P + e^−u L_x, R_y alike, at the
+nodes. Keeps for the Jacobian (`herm3` is evaluated again there from the state): the brackets (pr.chk), the state's ln P
+and the x halos of z, ln P and the field (:ch_u, :chh_*), ∂_z B_x, ∂_z B_y, e^−u, and the mean slope of ln P over the four
+neighbours (:ch_su, the Fourier rows).
+"""
+function common_height!(pr::TP, u)
+    par = pr.par; d3 = size(pr.z); hs = (pr.nt, pr.ny, 2)
+    U = tmap!(identity, buf(pr, :ch_u, d3...), u)
+    zh = halo2!(buf(pr, :chh_z, hs...), par, pr.z, (:ch_zl, :ch_zr, :ch_zsl, :ch_zsr))
+    uh = halo2!(buf(pr, :chh_u, hs...), par, U, (:ch_ul, :ch_ur, :ch_usl, :ch_usr))
+    xh = halo2!(buf(pr, :chh_x, hs...), par, pr.Bx, (:ch_xl, :ch_xr, :ch_xsl, :ch_xsr))
+    yh = halo2!(buf(pr, :chh_y, hs...), par, pr.By, (:ch_yl, :ch_yr, :ch_ysl, :ch_ysr))
+    wh = halo2!(buf(pr, :chh_w, hs...), par, pr.Bz, (:ch_wl, :ch_wr, :ch_wsl, :ch_wsr))
+    dbx = dzcol!(buf(pr, :ch_dbx, d3...), pr.Bx, pr.z); dby = dzcol!(buf(pr, :ch_dby, d3...), pr.By, pr.z)
+    cnt = buf(pr, :ch_cnt, 2, pr.ny, pr.nx); ee = buf(pr, :ch_e, pr.n1, pr.ny, pr.nx); sl = buf(pr, :ch_su, pr.n1, pr.ny, pr.nx)
+    common_height_cols!(pr, U, zh, uh, xh, yh, wh, dbx, dby, cnt, ee, sl)
+    na = 0.0; nb = 0.0
+    @inbounds for i in 1:pr.nx, j in 1:pr.ny; na += cnt[1, j, i]; nb += cnt[2, j, i]; end
+    pr.nout[1] = gcount(par, round(Int, na)); pr.nout[2] = gcount(par, round(Int, nb))
+    return pr
+end
+
+function common_height_cols!(pr::TP, u, zh, uh, xh, yh, wh, dbx, dby, cnt, ee, sl)
+    nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx; dx2 = 2pr.dx; dy2 = 2pr.dy
+    K = pr.chk; z = pr.z; Bx, By, Bz = pr.Bx, pr.By, pr.Bz
+    @cols i j nx ny begin
+        @inbounds begin
+            na = 0; nb = 0; a1 = 1; a2 = 1; a3 = 1; a4 = 1
+            for m in 1:n1
+                k = kc + m - 1; zz = z[k, j, i]
+                a1 = chbracket(z, zh, zz, a1, j, i, 1, nx, ny, nt); a2 = chbracket(z, zh, zz, a2, j, i, 2, nx, ny, nt)
+                a3 = chbracket(z, zh, zz, a3, j, i, 3, nx, ny, nt); a4 = chbracket(z, zh, zz, a4, j, i, 4, nx, ny, nt)
+                K[1][m, j, i] = a1; K[2][m, j, i] = a2; K[3][m, j, i] = a3; K[4][m, j, i] = a4
+                for a in (a1, a2, a3, a4); na += a == 0; nb += a == nt; end
+                h1 = herm3(z, zh, u, uh, By, yh, Bz, wh, zz, a1, nt, j, i, 1, nx, ny)
+                h2 = herm3(z, zh, u, uh, By, yh, Bz, wh, zz, a2, nt, j, i, 2, nx, ny)
+                h3 = herm3(z, zh, u, uh, Bx, xh, Bz, wh, zz, a3, nt, j, i, 3, nx, ny)
+                h4 = herm3(z, zh, u, uh, Bx, xh, Bz, wh, zz, a4, nt, j, i, 4, nx, ny)
+                Dxu = (h1[2][1] - h2[2][1]) / dx2; DxBy = (h1[2][2] - h2[2][2]) / dx2; DxBz = (h1[2][3] - h2[2][3]) / dx2
+                Dyu = (h3[2][1] - h4[2][1]) / dy2; DyBx = (h3[2][2] - h4[2][2]) / dy2; DyBz = (h3[2][3] - h4[2][3]) / dy2
+                Jx = (DyBz - dby[k, j, i]) / MU0; Jy = (dbx[k, j, i] - DxBz) / MU0; Jz = (DxBy - DyBx) / MU0
+                bx = Bx[k, j, i]; by = By[k, j, i]; bz = Bz[k, j, i]
+                Lx = Jy * bz - Jz * by; Ly = Jz * bx - Jx * bz; Lz = Jx * by - Jy * bx
+                pr.Lx[k, j, i] = Lx; pr.Ly[k, j, i] = Ly; pr.Lz[k, j, i] = Lz
+                e = exp(-u[k, j, i]); ee[m, j, i] = e
+                pr.Rx[m, j, i] = -Dxu + Lx * e; pr.Ry[m, j, i] = -Dyu + Ly * e
+                sl[m, j, i] = (h1[3][1] + h2[3][1] + h3[3][1] + h4[3][1]) / 4
+            end
+            cnt[1, j, i] = na; cnt[2, j, i] = nb
+        end
+    end
+    return pr
+end
+
+"""ch: `herm3` of node m of column (j, i) toward neighbour d at the evaluated state (`common_height!`), x steps with
+(P, Q) = (B_y, B_z), y steps (B_x, B_z)."""
+@inline function chh(pr::TP, z, zh, U, uh, xh, yh, wh, m, j, i, d)
+    @inbounds begin
+        k = node(pr, m); a = unsafe_trunc(Int, pr.chk[d][m, j, i])
+        return d <= 2 ? herm3(z, zh, U, uh, pr.By, yh, pr.Bz, wh, z[k, j, i], a, pr.nt, j, i, d, pr.nx, pr.ny) :
+                        herm3(z, zh, U, uh, pr.Bx, xh, pr.Bz, wh, z[k, j, i], a, pr.nt, j, i, d, pr.nx, pr.ny)
+    end
+end
+
+"""ch: the state buffers of `common_height!` that the Jacobian reads (z, its halos, ln P, its halos, the field halos)."""
+function chstate(pr::TP)
+    hs = (pr.nt, pr.ny, 2); d3 = size(pr.z)
+    return pr.z, buf(pr, :chh_z, hs...), buf(pr, :ch_u, d3...), buf(pr, :chh_u, hs...), buf(pr, :chh_x, hs...),
+           buf(pr, :chh_y, hs...), buf(pr, :chh_w, hs...)
+end
+
 """
 :full: r̃_f = s_f (R̄x_f − z̄x_f q_f, R̄y_f − z̄y_f q_f, q_f), q_f = Rz_f/Δz_f, at the evaluated state (R̄, z̄ the means of
 the face's two levels; z̄x = ∂z/∂x|_τ of `evaluate!`), the Cartesian components of r (module header), and the
@@ -632,14 +934,15 @@ coefficients of its Jacobian: s_f/Δz_f, q_f and z̄x_f, z̄y_f.
 """
 function face_residuals!(pr::TP)
     n1, kc = pr.n1, pr.kc; mm = withM(pr); mk = pr.mk
-    zx = buf(pr, :ev_zx, n1, pr.ny, pr.nx); zy = buf(pr, :ev_zy, n1, pr.ny, pr.nx)     # ∂z/∂x|_τ, ∂z/∂y|_τ (levels)
+    dz = pr.ch ? (0, 0, 0) : (n1, pr.ny, pr.nx); chd = pr.ch       # ch: R_x is Cartesian, no z̄ terms (z̄ = 0)
+    zx = buf(pr, :ev_zx, dz...); zy = buf(pr, :ev_zy, dz...)     # ∂z/∂x|_τ, ∂z/∂y|_τ (levels)
     @cols i j pr.nx pr.ny begin
         @inbounds begin
             for f in 1:n1-1
                 k = kc + f - 1; s = pr.sf[f, j, i]; d = pr.z[k, j, i] - pr.z[k+1, j, i]
                 pr.fr[f, j, i] = s / d; pr.fq[f, j, i] = pr.Rz[f, j, i] / d
                 fz = pr.fr[f, j, i] * pr.Rz[f, j, i]; pr.Fz[f, j, i] = fz
-                bx = 0.5 * (zx[f, j, i] + zx[f+1, j, i]); by = 0.5 * (zy[f, j, i] + zy[f+1, j, i])
+                bx = chd ? 0.0 : 0.5 * (zx[f, j, i] + zx[f+1, j, i]); by = chd ? 0.0 : 0.5 * (zy[f, j, i] + zy[f+1, j, i])
                 pr.zbx[f, j, i] = bx; pr.zby[f, j, i] = by
                 pr.Fx[f, j, i] = 0.5 * s * (pr.Rx[f, j, i] + pr.Rx[f+1, j, i]) - bx * fz
                 pr.Fy[f, j, i] = 0.5 * s * (pr.Ry[f, j, i] + pr.Ry[f+1, j, i]) - by * fz
@@ -978,31 +1281,37 @@ function phi_full(pr::TP)
     return gsum(pr.par, sum(s))
 end
 
-"""(jx, jy, jz) = J v; v slot 1 = δc (δz at the reference level), slots 2… = δ ln P."""
+"""(jx, jy, jz) = J v; v slot 1 = δc (δz at the reference level), slots 2… = δ ln P. Leaves δ ln P, δz (scratch 4, 5) and
+∂_xδz, ∂_yδz (6, 7; ch: the δL of the nodes in :ch_dl*, `ch_jvp!`)."""
 function Jop!(pr::TP, jx, jy, jz, v)
-    n1, ny, nx = pr.n1, pr.ny, pr.nx; mr = href(pr)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; mr = href(pr); sq = pr.sq
     du = scratch(pr, 4); dz = scratch(pr, 5); t = scratch(pr, 6); t2 = scratch(pr, 7)
     @cols i j nx ny begin
         @inbounds begin
             du[1, j, i] = 0.0
             for m in 2:n1; du[m, j, i] = v[m, j, i]; end
             # δa = −aχ δu: δz_f+1 = δz_f + h (aχ δu)_f,f+1 below the reference node, δz_f = δz_f+1 − h (aχ δu)_f,f+1 above it
+            # (sq: hqa δu_f + hqb δu_f+1, `simpson4!`)
             dz[mr, j, i] = v[1, j, i]
             for f in mr:n1-1
                 h = pr.dl[node(pr, f)] / 2
-                dz[f+1, j, i] = dz[f, j, i] + h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i])
+                dz[f+1, j, i] = dz[f, j, i] + (sq ? pr.hqa[f, j, i] * du[f, j, i] + pr.hqb[f, j, i] * du[f+1, j, i] :
+                                               h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i]))
             end
             for f in mr-1:-1:1
                 h = pr.dl[node(pr, f)] / 2
-                dz[f, j, i] = dz[f+1, j, i] - h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i])
+                dz[f, j, i] = dz[f+1, j, i] - (sq ? pr.hqa[f, j, i] * du[f, j, i] + pr.hqb[f, j, i] * du[f+1, j, i] :
+                                               h * (pr.aχ[f, j, i] * du[f, j, i] + pr.aχ[f+1, j, i] * du[f+1, j, i]))
             end
             for f in 1:n1-1
                 h = pr.dl[node(pr, f)] / 2
-                jz[f, j, i] = du[f+1, j, i] - du[f, j, i] - h * (pr.dw[f, j, i] * du[f, j, i] + pr.dw[f+1, j, i] * du[f+1, j, i])
+                jz[f, j, i] = du[f+1, j, i] - du[f, j, i] - (sq ? pr.rqa[f, j, i] * du[f, j, i] + pr.rqb[f, j, i] * du[f+1, j, i] :
+                                                             h * (pr.dw[f, j, i] * du[f, j, i] + pr.dw[f+1, j, i] * du[f+1, j, i]))
             end
             jz[n1, j, i] = 0.0
         end
     end
+    pr.ch && return ch_jvp!(pr, jx, jy, jz, du, dz)
     sddx!(jx, du, pr.dx, pr.par); sddx!(t, dz, pr.dx, pr.par)
     tmap!((a, W, b, l, d) -> -a - W * b + l * d, jx, jx, pr.W, t, pr.lx, du)
     sddy!(jy, du, pr.dy); sddy!(t2, dz, pr.dy)
@@ -1018,7 +1327,7 @@ function Jop!(pr::TP, jx, jy, jz, v)
                 jx[m, j, i] += pr.px[m, j, i] * ζ + pr.pXx[m, j, i] * X + pr.pYx[m, j, i] * Y
                 jy[m, j, i] += pr.py[m, j, i] * ζ + pr.pXy[m, j, i] * X + pr.pYy[m, j, i] * Y
                 T = pr.zζ[m, j, i] * ζ + pr.zX[m, j, i] * X + pr.zY[m, j, i] * Y
-                m >= 2 && (jz[m-1, j, i] += pr.dl[node(pr, m - 1)] / 2 * (Tp + T))
+                m >= 2 && (jz[m-1, j, i] += sq ? pr.lqa[m-1, j, i] * Tp + pr.lqb[m-1, j, i] * T : pr.dl[node(pr, m - 1)] / 2 * (Tp + T))
                 Tp = T
             end
         end
@@ -1032,6 +1341,70 @@ function Jop!(pr::TP, jx, jy, jz, v)
             end
         end
     end
+end
+
+"""
+ch part of `Jop!` from δ ln P and δz of the nodes (`du`, `dz`): per node and neighbour d the interpolated perturbation
+δf_d(z) = Σ cf δu_n[l] + Σ cz δz_n[l] + s δz (`herm3` at the evaluated state; levels at and above the cut: `chnode`; the
+field is fixed: no cf), δD_x f = (δf_E − δf_W)/(2dx), δ(∂_z B) = −∂_z B ζ, δJ, δL = δJ × B, δR_x = −δD_x ln P − e L_x δu +
+e δL_x (R_y alike), into jx, jy; the Lorentz part of the vertical rows, T = e δL_z (× a for the trapezoid), into jz as
+`Jop!`; δL into :ch_dlx, :ch_dly, :ch_dlz (`Jm!`).
+"""
+function ch_jvp!(pr::TP, jx, jy, jz, du, dz)
+    par = pr.par; d = size(du); hs = (pr.n1, pr.ny, 2)
+    duh = halo2!(buf(pr, :chj_uh, hs...), par, du, (:chj_ul, :chj_ur, :chj_usl, :chj_usr))
+    dzh = halo2!(buf(pr, :chj_zh, hs...), par, dz, (:chj_zl, :chj_zr, :chj_zsl, :chj_zsr))
+    return ch_jvp_cols!(pr, jx, jy, jz, du, dz, duh, dzh, buf(pr, :ch_dlx, d...), buf(pr, :ch_dly, d...), buf(pr, :ch_dlz, d...),
+                        chstate(pr)...)
+end
+
+"""ch: δf toward neighbour d of `herm3` coefficients `hc` (levels → nodes), δ ln P `du` and δz `dz` with their halos:
+(δ ln P part, δB₁ part, δB₂ part) without the node's own δz, and the three slopes."""
+@inline function chdelta(hc, du, duh, dz, dzh, kc, j, i, d, nx, ny)
+    @inbounds begin
+        l = hc[1]; cf = hc[4]; cu = hc[5]; cp = hc[6]; cq = hc[7]
+        fu = 0.0; fp = 0.0; fq = 0.0
+        for s in 1:4
+            n = chnode(l[s], kc); δz = nbv(dz, dzh, n, j, i, d, nx, ny)
+            fu += cf[s] * nbv(du, duh, n, j, i, d, nx, ny) + cu[s] * δz; fp += cp[s] * δz; fq += cq[s] * δz
+        end
+        return fu, fp, fq
+    end
+end
+
+function ch_jvp_cols!(pr::TP, jx, jy, jz, du, dz, duh, dzh, dLx, dLy, dLz, z, zh, U, uh, xh, yh, wh)
+    nt, kc, n1, ny, nx = pr.nt, pr.kc, pr.n1, pr.ny, pr.nx; dx2 = 2pr.dx; dy2 = 2pr.dy; sq = pr.sq
+    ee = buf(pr, :ch_e, n1, ny, nx); dbx = buf(pr, :ch_dbx, size(pr.z)...); dby = buf(pr, :ch_dby, size(pr.z)...)
+    @cols i j nx ny begin
+        @inbounds begin
+            Tp = 0.0
+            for m in 1:n1
+                k = node(pr, m); zP = dz[m, j, i]
+                zm = m == 1 ? dz[1, j, i] : dz[m-1, j, i]
+                ζ = m < n1 ? (zm - dz[m+1, j, i]) / pr.zden[m, j, i] : (dz[n1-1, j, i] - dz[n1, j, i]) / pr.zden[m, j, i]
+                h1 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 1); h2 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 2)
+                h3 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 3); h4 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 4)
+                u1, p1, q1 = chdelta(h1, du, duh, dz, dzh, kc, j, i, 1, nx, ny); u2, p2, q2 = chdelta(h2, du, duh, dz, dzh, kc, j, i, 2, nx, ny)
+                u3, p3, q3 = chdelta(h3, du, duh, dz, dzh, kc, j, i, 3, nx, ny); u4, p4, q4 = chdelta(h4, du, duh, dz, dzh, kc, j, i, 4, nx, ny)
+                s1 = h1[3]; s2 = h2[3]; s3 = h3[3]; s4 = h4[3]
+                dDxu = (u1 + s1[1] * zP - u2 - s2[1] * zP) / dx2
+                dDxBy = (p1 + s1[2] * zP - p2 - s2[2] * zP) / dx2; dDxBz = (q1 + s1[3] * zP - q2 - s2[3] * zP) / dx2
+                dDyu = (u3 + s3[1] * zP - u4 - s4[1] * zP) / dy2
+                dDyBx = (p3 + s3[2] * zP - p4 - s4[2] * zP) / dy2; dDyBz = (q3 + s3[3] * zP - q4 - s4[3] * zP) / dy2
+                dJx = (dDyBz + dby[k, j, i] * ζ) / MU0; dJy = (-dbx[k, j, i] * ζ - dDxBz) / MU0; dJz = (dDxBy - dDyBx) / MU0
+                bx = pr.Bx[k, j, i]; by = pr.By[k, j, i]; bz = pr.Bz[k, j, i]
+                lx = dJy * bz - dJz * by; ly = dJz * bx - dJx * bz; lz = dJx * by - dJy * bx
+                e = ee[m, j, i]; δu = du[m, j, i]
+                jx[m, j, i] = -dDxu - e * pr.Lx[k, j, i] * δu + e * lx
+                jy[m, j, i] = -dDyu - e * pr.Ly[k, j, i] * δu + e * ly
+                dLx[m, j, i] = lx; dLy[m, j, i] = ly; dLz[m, j, i] = lz
+                Tc = sq ? e * lz : e * pr.a[m, j, i] * lz
+                m >= 2 && (jz[m-1, j, i] += sq ? pr.lqa[m-1, j, i] * Tp + pr.lqb[m-1, j, i] * Tc : pr.dl[node(pr, m - 1)] / 2 * (Tp + Tc))
+                Tp = Tc
+            end
+        end
+    end
+    return nothing
 end
 
 """Horizontal weights of JᵀR with the R̄_h part of the vertical-balance residual added (inclined, D0)."""
@@ -1049,18 +1422,30 @@ end
 
 """out = Jᵀ (rx, ry, rz); `zq` (per face, or nothing): adds the cotangent of the term −zq_f rz_f δΔz_f (:full); `cX`, `cY`
 (per level, or nothing): cotangents of ∂_xδz, ∂_yδz added (:full); `cζ`, `cu` (per level, or nothing): those of ζ and
-of δ ln P on the level (withM: M = eL)."""
-function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothing, cζ = nothing, cu = nothing)
-    n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; mr = href(pr)
+of δ ln P on the level (withM: M = eL). ch: `hx`, `hy`, `hz` (per level, or nothing) the cotangents of e^−u L (withM)
+in place of cζ, cX, cY (`ch_jt!`)."""
+function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothing, cζ = nothing, cu = nothing,
+               hx = nothing, hy = nothing, hz = nothing)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; mr = href(pr); sq = pr.sq
     rx, ry = vertical(pr) ? vertical_weights(pr, rx0, ry0, rz) : (rx0, ry0)   # one assignment: no boxed captures
     a = scratch(pr, 8); b = scratch(pr, 9); t = scratch(pr, 10); gX = scratch(pr, 11); gY = scratch(pr, 12); gζ = scratch(pr, 13)
+    pr.ch ? ch_jt!(pr, out, t, gζ, rx, ry, rz, cu, hx, hy, hz) : JTlevels!(pr, out, a, b, t, gX, gY, gζ, rx, ry, rz, cX, cY, cζ, cu)
+    JTcolumns!(pr, out, t, gζ, rz, zq)
+    return out
+end
+
+"""The τ-surface part of `JTop!`: level cotangents of R_x, R_y (and the Lorentz terms of the vertical rows) onto δ ln P
+(`out`), δz (`t`) and ζ (`gζ`, divided by its denominator)."""
+function JTlevels!(pr::TP, out, a, b, t, gX, gY, gζ, rx, ry, rz, cX, cY, cζ, cu)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par; sq = pr.sq
     sddx!(out, rx, pr.dx, par); sddy!(a, ry, pr.dy)            # (−D)ᵀ = D
     tmap!((o, a, lx, x, ly, y) -> o + (a + lx * x + ly * y), out, out, a, pr.lx, rx, pr.ly, ry)
     tmap!(*, a, pr.W, rx); tmap!(*, b, pr.W, ry)
     sddx!(t, a, pr.dx, par); sddy!(a, b, pr.dy); tmap!(+, t, t, a)   # gradient with respect to δz on the nodes
     @cols i j nx ny begin
         @inbounds for m in 1:n1
-            sm = (m >= 2 ? pr.dl[node(pr, m - 1)] / 2 * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.dl[node(pr, m)] / 2 * rz[m, j, i] : 0.0)
+            sm = sq ? (m >= 2 ? pr.lqb[m-1, j, i] * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.lqa[m, j, i] * rz[m, j, i] : 0.0) :
+                 (m >= 2 ? pr.dl[node(pr, m - 1)] / 2 * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.dl[node(pr, m)] / 2 * rz[m, j, i] : 0.0)
             X = rx[m, j, i]; Y = ry[m, j, i]
             gζ[m, j, i] = (pr.px[m, j, i] * X + pr.py[m, j, i] * Y + pr.zζ[m, j, i] * sm + (cζ === nothing ? 0.0 : cζ[m, j, i])) /
                           pr.zden[m, j, i]
@@ -1071,6 +1456,13 @@ function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothi
         end
     end
     sddx!(a, gX, pr.dx, par); tmap!(-, t, t, a); sddy!(a, gY, pr.dy); tmap!(-, t, t, a)     # Dᵀ = −D
+    return nothing
+end
+
+"""The column part of `JTop!`: ζ's cotangent `gζ` onto δz, the δΔz terms (inclined; `zq`), the vertical rows (sq: rqa,
+rqb) and the height operator (sq: hqa, hqb), the cotangents `t` of δz onto δ ln P and δc (slot 1)."""
+function JTcolumns!(pr::TP, out, t, gζ, rz, zq)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; mr = href(pr); sq = pr.sq
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1-1
@@ -1098,26 +1490,120 @@ function JTop!(pr::TP, out, rx0, ry0, rz, zq = nothing, cX = nothing, cY = nothi
             for f in n1-1:-1:1
                 h = pr.dl[node(pr, f)] / 2
                 r = rz[f, j, i]
-                out[f+1, j, i] += r * (1 - h * pr.dw[f+1, j, i])
-                out[f, j, i] += r * (-1 - h * pr.dw[f, j, i])
+                out[f+1, j, i] += r * (1 - (sq ? pr.rqb[f, j, i] : h * pr.dw[f+1, j, i]))
+                out[f, j, i] += r * (-1 - (sq ? pr.rqa[f, j, i] : h * pr.dw[f, j, i]))
                 tc += t[f+1, j, i]
                 if f >= mr                                     # faces below the reference node move the nodes under them
                     G += t[f+1, j, i]
-                    out[f, j, i] += h * pr.aχ[f, j, i] * G
-                    out[f+1, j, i] += h * pr.aχ[f+1, j, i] * G
+                    out[f, j, i] += (sq ? pr.hqa[f, j, i] : h * pr.aχ[f, j, i]) * G
+                    out[f+1, j, i] += (sq ? pr.hqb[f, j, i] : h * pr.aχ[f+1, j, i]) * G
                 end
             end
             G = 0.0
             for f in 1:mr-1                                    # faces above it, with the opposite sign, the nodes over them
                 h = pr.dl[node(pr, f)] / 2
                 G += t[f, j, i]
-                out[f, j, i] -= h * pr.aχ[f, j, i] * G
-                out[f+1, j, i] -= h * pr.aχ[f+1, j, i] * G
+                out[f, j, i] -= (sq ? pr.hqa[f, j, i] : h * pr.aχ[f, j, i]) * G
+                out[f+1, j, i] -= (sq ? pr.hqb[f, j, i] : h * pr.aχ[f+1, j, i]) * G
             end
             out[1, j, i] = tc                                  # slot 1 is δc (ln P at k_c is fixed)
         end
     end
     return out
+end
+
+"""
+ch part of `JTop!`, the transpose of `ch_jvp!`: per node, the cotangents of R_x, R_y (rx, ry), of the Lorentz part of the
+vertical rows (from rz) and withM of e^−u L (hx, hy, hz) give that of δL (gL), of δJ (B × gL/μ₀), of the derivatives
+δD f and ζ; δD_x f = (δf_E − δf_W)/(2dx) with δf_d = Σ cf δu_n + Σ cz δz_n + s δz (`herm3`) sends Σ_d ±c s_d/(2Δ) to the
+node's δz and the rest to the levels of the neighbours. Pass 1 writes the node's own terms (out: δ ln P, t: δz, gζ) and per
+node the cotangents of the three x derivatives (cX: δD_x ln P, δD_x B_y, δD_x B_z, over 2dx) and y ones (cY: δD_y ln P,
+δD_y B_x, δD_y B_z, over 2dy); pass 2 gathers, per column, those of the nodes of its four neighbours whose brackets lie in
+it (`herm3` on the column's own profile at the neighbour node's height; x halos across ranks), in a fixed order: the same
+sums on any thread count or decomposition.
+"""
+function ch_jt!(pr::TP, out, t, gζ, rx, ry, rz, cu, hx, hy, hz)
+    par = pr.par; d = size(out); hs = (pr.n1, pr.ny, 2)
+    cX = (buf(pr, :chq_x1, d...), buf(pr, :chq_x2, d...), buf(pr, :chq_x3, d...))
+    cY = (buf(pr, :chq_y1, d...), buf(pr, :chq_y2, d...), buf(pr, :chq_y3, d...))
+    st = chstate(pr)
+    ch_jt_nodes!(pr, out, t, gζ, rx, ry, rz, cu, hx, hy, hz, cX, cY, st...)
+    xh = (halo2!(buf(pr, :chq_h1, hs...), par, cX[1], (:chq_1l, :chq_1r, :chq_1sl, :chq_1sr)),
+          halo2!(buf(pr, :chq_h2, hs...), par, cX[2], (:chq_2l, :chq_2r, :chq_2sl, :chq_2sr)),
+          halo2!(buf(pr, :chq_h3, hs...), par, cX[3], (:chq_3l, :chq_3r, :chq_3sl, :chq_3sr)))
+    kh = (halo2!(buf(pr, :chq_ke, hs...), par, pr.chk[1], (:chq_kel, :chq_ker, :chq_kesl, :chq_kesr)),
+          halo2!(buf(pr, :chq_kw, hs...), par, pr.chk[2], (:chq_kwl, :chq_kwr, :chq_kwsl, :chq_kwsr)))
+    return ch_jt_gather!(pr, out, t, cX, cY, xh, kh, st...)
+end
+
+function ch_jt_nodes!(pr::TP, out, t, gζ, rx, ry, rz, cu, hx, hy, hz, cX, cY, z, zh, U, uh, xh, yh, wh)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; dx2 = 2pr.dx; dy2 = 2pr.dy; sq = pr.sq; mk = pr.mk
+    ee = buf(pr, :ch_e, n1, ny, nx); dbx = buf(pr, :ch_dbx, size(pr.z)...); dby = buf(pr, :ch_dby, size(pr.z)...)
+    @cols i j nx ny begin
+        @inbounds for m in 1:n1
+            k = node(pr, m); e = ee[m, j, i]
+            sm = sq ? (m >= 2 ? pr.lqb[m-1, j, i] * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.lqa[m, j, i] * rz[m, j, i] : 0.0) :
+                 pr.a[m, j, i] * ((m >= 2 ? pr.dl[node(pr, m - 1)] / 2 * rz[m-1, j, i] : 0.0) + (m < n1 ? pr.dl[node(pr, m)] / 2 * rz[m, j, i] : 0.0))
+            X = rx[m, j, i]; Y = ry[m, j, i]
+            gx = e * X; gy = e * Y; gz = e * sm
+            o = pr.lx[m, j, i] * X + pr.ly[m, j, i] * Y
+            if hx !== nothing                                  # δ(eL) = e δL − eL δu
+                gx += e * hx[m, j, i]; gy += e * hy[m, j, i]; gz += e * hz[m, j, i]
+                o -= mk[10][m, j, i] * hx[m, j, i] + mk[11][m, j, i] * hy[m, j, i] + mk[12][m, j, i] * hz[m, j, i]
+            end
+            cu === nothing || (o += cu[m, j, i])
+            out[m, j, i] = o
+            bx = pr.Bx[k, j, i]; by = pr.By[k, j, i]; bz = pr.Bz[k, j, i]
+            Jx = (by * gz - bz * gy) / MU0; Jy = (bz * gx - bx * gz) / MU0; Jz = (bx * gy - by * gx) / MU0
+            gζ[m, j, i] = (Jx * dby[k, j, i] - Jy * dbx[k, j, i]) / pr.zden[m, j, i]
+            xu = -X / dx2; xp = Jz / dx2; xq = -Jy / dx2               # of δD_x ln P, δD_x B_y, δD_x B_z (/2dx)
+            yu = -Y / dy2; yp = -Jz / dy2; yq = Jx / dy2               # of δD_y ln P, δD_y B_x, δD_y B_z (/2dy)
+            cX[1][m, j, i] = xu; cX[2][m, j, i] = xp; cX[3][m, j, i] = xq
+            cY[1][m, j, i] = yu; cY[2][m, j, i] = yp; cY[3][m, j, i] = yq
+            s1 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 1)[3]; s2 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 2)[3]
+            s3 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 3)[3]; s4 = chh(pr, z, zh, U, uh, xh, yh, wh, m, j, i, 4)[3]
+            t[m, j, i] = xu * (s1[1] - s2[1]) + xp * (s1[2] - s2[2]) + xq * (s1[3] - s2[3]) +
+                         yu * (s3[1] - s4[1]) + yp * (s3[2] - s4[2]) + yq * (s3[3] - s4[3])
+        end
+    end
+    return nothing
+end
+
+function ch_jt_gather!(pr::TP, out, t, cX, cY, xh3, kh, z, zh, U, uh, xh, yh, wh)
+    n1, ny, nx, kc, nt = pr.n1, pr.ny, pr.nx, pr.kc, pr.nt; K = pr.chk
+    @cols i j nx ny begin
+        @inbounds begin
+            jn = j == ny ? 1 : j + 1; js = j == 1 ? ny : j - 1
+            for src in 1:4                                     # the neighbour whose bracket toward (j, i) is taken
+                for m in 1:n1
+                    k = kc + m - 1
+                    if src == 1                                # W neighbour (i − 1): its E bracket, +cX
+                        il = i == 1
+                        zz = il ? zh[k, j, 1] : z[k, j, i-1]; a = unsafe_trunc(Int, il ? kh[1][m, j, 1] : K[1][m, j, i-1])
+                        cu = il ? xh3[1][m, j, 1] : cX[1][m, j, i-1]; cp = il ? xh3[2][m, j, 1] : cX[2][m, j, i-1]
+                        cq = il ? xh3[3][m, j, 1] : cX[3][m, j, i-1]
+                    elseif src == 2                            # E neighbour (i + 1): its W bracket, −cX
+                        ir = i == nx
+                        zz = ir ? zh[k, j, 2] : z[k, j, i+1]; a = unsafe_trunc(Int, ir ? kh[2][m, j, 2] : K[2][m, j, i+1])
+                        cu = -(ir ? xh3[1][m, j, 2] : cX[1][m, j, i+1]); cp = -(ir ? xh3[2][m, j, 2] : cX[2][m, j, i+1])
+                        cq = -(ir ? xh3[3][m, j, 2] : cX[3][m, j, i+1])
+                    elseif src == 3                            # S neighbour (j − 1): its N bracket, +cY
+                        zz = z[k, js, i]; a = unsafe_trunc(Int, K[3][m, js, i]); cu = cY[1][m, js, i]; cp = cY[2][m, js, i]; cq = cY[3][m, js, i]
+                    else                                       # N neighbour (j + 1): its S bracket, −cY
+                        zz = z[k, jn, i]; a = unsafe_trunc(Int, K[4][m, jn, i]); cu = -cY[1][m, jn, i]; cp = -cY[2][m, jn, i]; cq = -cY[3][m, jn, i]
+                    end
+                    hc = src <= 2 ? herm3(z, zh, U, uh, pr.By, yh, pr.Bz, wh, zz, a, nt, j, i, 0, nx, ny) :
+                                    herm3(z, zh, U, uh, pr.Bx, xh, pr.Bz, wh, zz, a, nt, j, i, 0, nx, ny)
+                    l = hc[1]; cf = hc[4]; czu = hc[5]; czp = hc[6]; czq = hc[7]
+                    for s in 1:4
+                        n = chnode(l[s], kc)
+                        out[n, j, i] += cf[s] * cu; t[n, j, i] += czu[s] * cu + czp[s] * cp + czq[s] * cq
+                    end
+                end
+            end
+        end
+    end
+    return nothing
 end
 
 """
@@ -1127,12 +1613,16 @@ JVP's δz (scratch 5), δr̃_x = s_f (δRx_k + δRx_k+1)/2 − r̃_z δz̄x_f �
 """
 function Jfull!(pr::TP, fx, fy, fz, v)
     Jop!(pr, fx, fy, fz, v)
-    n1 = pr.n1; dz = scratch(pr, 5); X = scratch(pr, 6); Y = scratch(pr, 7)
+    n1 = pr.n1; dz = scratch(pr, 5); X = scratch(pr, 6); Y = scratch(pr, 7); chd = pr.ch
     @cols i j pr.nx pr.ny begin
         @inbounds begin
             for f in 1:n1-1                                    # in place: row f+1 is read before it is overwritten
                 s = 0.5 * pr.sf[f, j, i]; Fz = pr.Fz[f, j, i]
                 dfz = pr.fr[f, j, i] * (fz[f, j, i] - pr.fq[f, j, i] * (dz[f, j, i] - dz[f+1, j, i])); fz[f, j, i] = dfz
+                if chd                                         # ch: R_x is Cartesian (no z̄ terms)
+                    fx[f, j, i] = s * (fx[f, j, i] + fx[f+1, j, i]); fy[f, j, i] = s * (fy[f, j, i] + fy[f+1, j, i])
+                    continue
+                end
                 fx[f, j, i] = s * (fx[f, j, i] + fx[f+1, j, i]) - 0.5 * Fz * (X[f, j, i] + X[f+1, j, i]) - pr.zbx[f, j, i] * dfz
                 fy[f, j, i] = s * (fy[f, j, i] + fy[f+1, j, i]) - 0.5 * Fz * (Y[f, j, i] + Y[f+1, j, i]) - pr.zby[f, j, i] * dfz
             end
@@ -1153,6 +1643,7 @@ function JTfull!(pr::TP, out, gx, gy, gz, hx = nothing, hy = nothing, hz = nothi
     rx = buf(pr, :jtf_rx, n1, ny, nx); ry = buf(pr, :jtf_ry, n1, ny, nx); rz = buf(pr, :jtf_rz, n1, ny, nx)
     cX = buf(pr, :jtf_cx, n1, ny, nx); cY = buf(pr, :jtf_cy, n1, ny, nx)
     cζ = hx === nothing ? cX : buf(pr, :jtf_cz, n1, ny, nx); cu = hx === nothing ? cX : buf(pr, :jtf_cu, n1, ny, nx)   # (concrete types)
+    pr.ch && return JTfull_ch!(pr, out, gx, gy, gz, hx, hy, hz, hb, rx, ry, rz, cu)
     @cols i j nx ny begin
         @inbounds begin
             for m in 1:n1
@@ -1179,11 +1670,34 @@ function JTfull!(pr::TP, out, gx, gy, gz, hx = nothing, hy = nothing, hz = nothi
     return hx === nothing ? JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY) : JTop!(pr, out, rx, ry, rz, pr.fq, cX, cY, cζ, cu)
 end
 
+"""ch: `JTfull!` with Cartesian R_x (no z̄ terms): level cotangents of R_x, R_y, the face ones of Rz, withM those of e^−u L
+onto the levels (s_f/2 each) and of δ ln P (−e L·, bup the ln β ones), then `JTop!` (`ch_jt!`)."""
+function JTfull_ch!(pr::TP, out, gx, gy, gz, hx, hy, hz, hb, rx, ry, rz, cu)
+    n1, ny, nx = pr.n1, pr.ny, pr.nx; mk = pr.mk; d = hx === nothing ? (0, 0, 0) : (n1, ny, nx)
+    lx = buf(pr, :jtf_lx, d...); ly = buf(pr, :jtf_ly, d...); lz = buf(pr, :jtf_lz, d...)
+    @cols i j nx ny begin
+        @inbounds for m in 1:n1
+            a = m < n1 ? 0.5 * pr.sf[m, j, i] : 0.0; b = m > 1 ? 0.5 * pr.sf[m-1, j, i] : 0.0
+            rx[m, j, i] = (m < n1 ? a * gx[m, j, i] : 0.0) + (m > 1 ? b * gx[m-1, j, i] : 0.0)
+            ry[m, j, i] = (m < n1 ? a * gy[m, j, i] : 0.0) + (m > 1 ? b * gy[m-1, j, i] : 0.0)
+            rz[m, j, i] = m < n1 ? pr.fr[m, j, i] * gz[m, j, i] : 0.0
+            if hx !== nothing
+                lx[m, j, i] = (m < n1 ? a * hx[m, j, i] : 0.0) + (m > 1 ? b * hx[m-1, j, i] : 0.0)
+                ly[m, j, i] = (m < n1 ? a * hy[m, j, i] : 0.0) + (m > 1 ? b * hy[m-1, j, i] : 0.0)
+                lz[m, j, i] = (m < n1 ? a * hz[m, j, i] : 0.0) + (m > 1 ? b * hz[m-1, j, i] : 0.0)
+                cu[m, j, i] = hb === nothing ? 0.0 : 0.5 * ((m < n1 ? hb[m, j, i] : 0.0) + (m > 1 ? hb[m-1, j, i] : 0.0))
+            end
+        end
+    end
+    return hx === nothing ? JTop!(pr, out, rx, ry, rz, pr.fq) : JTop!(pr, out, rx, ry, rz, pr.fq, nothing, nothing, nothing, cu, lx, ly, lz)
+end
+
 """
 withM: (mx, my, mz) = J v of M̃ per face (row n1 zero), after `Jfull!` (its Jop! leaves δ ln P, δz, ∂_xδz, ∂_yδz in
 scratch 4–7): δM̃_f = s_f (δ(eL)_k + δ(eL)_k+1)/2, δ(eL) as in `JTfull!`, ζ from δz as in Jop!.
 """
 function Jm!(pr::TP, mx, my, mz)
+    pr.ch && return Jm_ch!(pr, mx, my, mz)
     n1 = pr.n1; du = scratch(pr, 4); dz = scratch(pr, 5); X = scratch(pr, 6); Y = scratch(pr, 7); mk = pr.mk
     @cols i j pr.nx pr.ny begin
         @inbounds begin
@@ -1195,6 +1709,29 @@ function Jm!(pr::TP, mx, my, mz)
                 lx = mk[1][m, j, i] * ζ + mk[4][m, j, i] * x + mk[7][m, j, i] * y - mk[10][m, j, i] * d
                 ly = mk[2][m, j, i] * ζ + mk[5][m, j, i] * x + mk[8][m, j, i] * y - mk[11][m, j, i] * d
                 lz = mk[3][m, j, i] * ζ + mk[6][m, j, i] * x + mk[9][m, j, i] * y - mk[12][m, j, i] * d
+                if m >= 2
+                    h = 0.5 * pr.sf[m-1, j, i]
+                    mx[m-1, j, i] = h * (ax + lx); my[m-1, j, i] = h * (ay + ly); mz[m-1, j, i] = h * (az + lz)
+                end
+                ax = lx; ay = ly; az = lz
+            end
+            mx[n1, j, i] = my[n1, j, i] = mz[n1, j, i] = 0.0
+        end
+    end
+    return mx, my, mz
+end
+
+"""ch: `Jm!` from the δL of the nodes that `ch_jvp!` leaves (:ch_dl*): δ(eL) = e δL − eL δu, δM̃_f = s_f (δ(eL)_k + δ(eL)_k+1)/2."""
+function Jm_ch!(pr::TP, mx, my, mz)
+    n1 = pr.n1; du = scratch(pr, 4); mk = pr.mk; d = size(du); ee = buf(pr, :ch_e, d...)
+    dLx = buf(pr, :ch_dlx, d...); dLy = buf(pr, :ch_dly, d...); dLz = buf(pr, :ch_dlz, d...)
+    @cols i j pr.nx pr.ny begin
+        @inbounds begin
+            ax = 0.0; ay = 0.0; az = 0.0
+            for m in 1:n1
+                e = ee[m, j, i]; δ = du[m, j, i]
+                lx = e * dLx[m, j, i] - mk[10][m, j, i] * δ; ly = e * dLy[m, j, i] - mk[11][m, j, i] * δ
+                lz = e * dLz[m, j, i] - mk[12][m, j, i] * δ
                 if m >= 2
                     h = 0.5 * pr.sf[m-1, j, i]
                     mx[m-1, j, i] = h * (ax + lx); my[m-1, j, i] = h * (ay + ly); mz[m-1, j, i] = h * (az + lz)
@@ -1381,13 +1918,14 @@ are left out."""
 function setprec!(pr::TP)
     pr.prec == :fourier || colblocks!(pr)
     pr.prec == :block && return pr
-    n1 = pr.n1; par = pr.par
-    aχ = gmedians(par, pr.aχ); dw = gmedians(par, pr.dw); W = gmedians(par, pr.W)
+    n1 = pr.n1; par = pr.par; sq = pr.sq
+    aχ = gmedians(par, sq ? pr.hqa : pr.aχ); dw = gmedians(par, sq ? pr.rqa : pr.dw); W = gmedians(par, pr.W)
+    hb = sq ? gmedians(par, pr.hqb) : aχ; db = sq ? gmedians(par, pr.rqb) : dw     # sq: the Simpson coefficients per face
     Gz = zeros(n1 - 1, n1)
     for f in 1:n1-1
         h = pr.dl[node(pr, f)] / 2
-        Gz[f, f+1] = 1 - h * dw[f+1]
-        f >= 2 && (Gz[f, f] = -1 - h * dw[f])
+        Gz[f, f+1] = sq ? 1 - db[f] : 1 - h * dw[f+1]
+        f >= 2 && (Gz[f, f] = sq ? -1 - dw[f] : -1 - h * dw[f])
     end
     S = zeros(n1, n1)                                          # δz_m = δc + Σ S[m, m'] δu_m' (δc at the reference node)
     mr = href(pr)
@@ -1395,17 +1933,20 @@ function setprec!(pr::TP)
         S[m, 1] = 1.0
         for f in (m >= mr ? (mr:m-1) : (m:mr-1))
             h = (m >= mr ? 1 : -1) * pr.dl[node(pr, f)] / 2
-            f >= 2 && (S[m, f] += h * aχ[f])
-            S[m, f+1] += h * aχ[f+1]
+            sg = m >= mr ? 1 : -1
+            f >= 2 && (S[m, f] += sq ? sg * aχ[f] : h * aχ[f])
+            S[m, f+1] += sq ? sg * hb[f] : h * aχ[f+1]
         end
     end
-    Gh = -(W .* S); for m in 2:n1; Gh[m, m] -= 1; end
+    # ch: δR_x = −∂_x(δu − s δz) with s the slope of ln P along z (layer median of the four neighbours'), in place of −W
+    sl = pr.ch ? gmedians(par, buf(pr, :ch_su, size(pr.W)...)) : W
+    Gh = pr.ch ? sl .* S : -(W .* S); for m in 2:n1; Gh[m, m] -= 1; end
     d = pr.fdamp && pr.mlm > 0 ? pr.ereg .+ pr.mlm .* gmedians(par, pr.dlm) : pr.ereg   # the damping of Aop!, layer medians
     if faces(pr)                                                # the face rows (δΔz_f = (S_f − S_f+1) δ)
         ρ = gmedians(par, pr.fr); q = gmedians(par, pr.fq); sb = gmedians(par, pr.sf)
         Hf = zeros(n1 - 1, n1)                                 # s̄ (Ḡh − q̄ S̄): the Cartesian −r̃_z δz̄ with r̃_z = s q
         for f in 1:n1-1
-            for l in 1:n1; Hf[f, l] = sb[f] / 2 * (Gh[f, l] + Gh[f+1, l] - q[f] * (S[f, l] + S[f+1, l])); end
+            for l in 1:n1; Hf[f, l] = sb[f] / 2 * (Gh[f, l] + Gh[f+1, l] - (pr.ch ? 0.0 : q[f]) * (S[f, l] + S[f+1, l])); end
             for l in 1:n1; Gz[f, l] = ρ[f] * (Gz[f, l] - q[f] * (S[f, l] - S[f+1, l])); end
         end
         z2 = gmedians(par, pr.zbx .^ 2 .+ pr.zby .^ 2)[1:n1-1]        # −z̄ δr̃_z: its square on the vertical row
@@ -1509,12 +2050,16 @@ function colblocks!(pr::TP)
     n1, ny, nx = pr.n1, pr.ny, pr.nx; par = pr.par
     size(pr.blk) == (n1, n1, ny, nx) || (pr.blk = zeros(n1, n1, ny, nx))
     size(pr.dlm) == (n1, ny, nx) || (pr.dlm = zeros(n1, ny, nx))
-    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = faces(pr)
-    Wh = xhalo(par, pr.W); Xxh = xhalo(par, pr.pXx); Xyh = xhalo(par, pr.pXy); zXh = xhalo(par, pr.zX); vdh = xhalo(par, pr.vd)
+    vt = vertical(pr); tx = pr.tx; ty = pr.ty; mr = href(pr); fu = faces(pr); sq = pr.sq; chd = pr.ch
+    Wh = xhalo(par, pr.W); vdh = xhalo(par, pr.vd)
+    Xxh = chd ? Wh : xhalo(par, pr.pXx); Xyh = chd ? Wh : xhalo(par, pr.pXy); zXh = chd ? Wh : xhalo(par, pr.zX)
+    chx = chd ? ch_halos(pr) : nothing                          # ch: the x neighbours' brackets toward P and their data
+    st = chd ? chstate(pr) : nothing                            # ch: the state of `herm3`
+    qah = sq && !chd ? xhalo(par, pr.lqa) : Wh; qbh = sq && !chd ? xhalo(par, pr.lqb) : Wh   # sq: R's ∫ a weights
     sfh = fu ? xhalo(par, pr.sf) : Wh; frh = fu ? xhalo(par, pr.fr) : Wh       # :full: face scales of the x neighbours
     Fzh = fu ? xhalo(par, pr.Fz) : Wh; zbxh = fu ? xhalo(par, pr.zbx) : Wh; zbyh = fu ? xhalo(par, pr.zby) : Wh
     mm = withM(pr); mk = pr.mk                                  # withM: the x neighbours' eL_X and face maps
-    mXh = mm ? [xhalo(par, mk[a]) for a in 4:6] : [Wh]; kph = mm ? [xhalo(par, A) for A in (pr.bfx, pr.bfy, pr.bfz, pr.mal, pr.mcc, pr.mee)] : [Wh]
+    mXh = mm && !chd ? [xhalo(par, mk[a]) for a in 4:6] : [Wh]; kph = mm ? [xhalo(par, A) for A in (pr.bfx, pr.bfy, pr.bfz, pr.mal, pr.mcc, pr.mee)] : [Wh]
     hf = [pr.dl[node(pr, f)] / 2 for f in 1:n1-1]
     wh = fu ? vcat(pr.wf, 0.0) : pr.wc                          # weights of the horizontal rows (:full: faces, row n1 zero)
     nfail = Threads.Atomic{Int}(0)
@@ -1524,6 +2069,7 @@ function colblocks!(pr::TP)
         cW = zeros(n1); c1 = zeros(n1); c2 = zeros(n1); cT = zeros(n1); cV = zeros(n1)        # neighbour coefficients
         cS = zeros(n1); cR = zeros(n1)                                                        # :full: s_f, s_f/Δz_f of R
         cF = zeros(n1); cZx = zeros(n1); cZy = zeros(n1)                                      # :full: r̃_z, z̄x, z̄y of R
+        cQa = zeros(n1); cQb = zeros(n1)                                                      # sq: lqa, lqb of R
         Mx = zeros(n1, n1); My = zeros(n1, n1); Mz = zeros(n1, n1)                            # withM: rows of δM̃
         cL = zeros(n1, 3); cK = zeros(n1, 6); G6 = zeros(n1, 6)                               # withM: R's eL_X|Y, maps; scratch
         G7 = zeros(pr.bup ? n1 : 0, 7)                                                        # bup: scratch
@@ -1534,13 +2080,13 @@ function colblocks!(pr::TP)
             fill!(Zm, 0.0); Zm[1, mr] = 1.0                     # Zm[:, m] = row m of the δz map (transposed)
             for f in mr:n1-1                                    # down from the reference node
                 for l in 1:f; Zm[l, f+1] = Zm[l, f]; end
-                f >= 2 && (Zm[f, f+1] += hf[f] * pr.aχ[f, j, i])
-                Zm[f+1, f+1] += hf[f] * pr.aχ[f+1, j, i]
+                f >= 2 && (Zm[f, f+1] += sq ? pr.hqa[f, j, i] : hf[f] * pr.aχ[f, j, i])
+                Zm[f+1, f+1] += sq ? pr.hqb[f, j, i] : hf[f] * pr.aχ[f+1, j, i]
             end
             for f in mr-1:-1:1                                  # up from it to the cut
                 for l in 1:n1; Zm[l, f] = Zm[l, f+1]; end
-                f >= 2 && (Zm[f, f] -= hf[f] * pr.aχ[f, j, i])
-                Zm[f+1, f] -= hf[f] * pr.aχ[f+1, j, i]
+                f >= 2 && (Zm[f, f] -= sq ? pr.hqa[f, j, i] : hf[f] * pr.aχ[f, j, i])
+                Zm[f+1, f] -= sq ? pr.hqb[f, j, i] : hf[f] * pr.aχ[f+1, j, i]
             end
             for m in 1:n1
                 a, b = m == n1 ? (n1 - 1, n1) : (m == 1 ? 1 : m - 1, m + 1)
@@ -1548,14 +2094,25 @@ function colblocks!(pr::TP)
                 for l in 1:n1; Zt[l, m] = (Zm[l, a] - Zm[l, b]) / d; end
             end
             # rows of column P itself
-            for m in 1:n1, l in 1:n1
-                Jx[l, m] = pr.px[m, j, i] * Zt[l, m]; Jy[l, m] = pr.py[m, j, i] * Zt[l, m]; T[l, m] = pr.zζ[m, j, i] * Zt[l, m]
+            if chd                                              # ch: δz_P and ζ terms of the node (`ch_own`)
+                for m in 1:n1
+                    cx0, cy0, cT0, cxζ, cyζ, cTζ, L0x, L0y, L0z, Lζx, Lζy, Lζz = ch_own(pr, st, m, j, i)
+                    for l in 1:n1
+                        zm = Zm[l, m]; zt = Zt[l, m]
+                        Jx[l, m] = cx0 * zm + cxζ * zt; Jy[l, m] = cy0 * zm + cyζ * zt; T[l, m] = cT0 * zm + cTζ * zt
+                        mm && (Mx[l, m] = L0x * zm + Lζx * zt; My[l, m] = L0y * zm + Lζy * zt; Mz[l, m] = L0z * zm + Lζz * zt)
+                    end
+                end
+            else
+                for m in 1:n1, l in 1:n1
+                    Jx[l, m] = pr.px[m, j, i] * Zt[l, m]; Jy[l, m] = pr.py[m, j, i] * Zt[l, m]; T[l, m] = pr.zζ[m, j, i] * Zt[l, m]
+                end
             end
             for m in 2:n1; Jx[m, m] += pr.lx[m, j, i]; Jy[m, m] += pr.ly[m, j, i]; end
             for f in 1:n1-1
-                for l in 1:n1; Jz[l, f] = hf[f] * (T[l, f] + T[l, f+1]); end
-                f >= 2 && (Jz[f, f] += -1 - hf[f] * pr.dw[f, j, i])
-                Jz[f+1, f] += 1 - hf[f] * pr.dw[f+1, j, i]
+                for l in 1:n1; Jz[l, f] = sq ? pr.lqa[f, j, i] * T[l, f] + pr.lqb[f, j, i] * T[l, f+1] : hf[f] * (T[l, f] + T[l, f+1]); end
+                f >= 2 && (Jz[f, f] += -1 - (sq ? pr.rqa[f, j, i] : hf[f] * pr.dw[f, j, i]))
+                Jz[f+1, f] += 1 - (sq ? pr.rqb[f, j, i] : hf[f] * pr.dw[f+1, j, i])
                 if vt
                     q = pr.vq[f, j, i]; vd = 0.5 * pr.vd[f, j, i]
                     for l in 1:n1
@@ -1575,6 +2132,7 @@ function colblocks!(pr::TP)
             end
             if mm                                               # δM̃ of P's own faces: δ(eL) = eL_ζ ζ − eL δ ln P (X, Y: neighbours)
                 for m in 1:n1, l in 1:n1
+                    chd && break                                # ch: set with the own rows
                     zt = Zt[l, m]; Mx[l, m] = mk[1][m, j, i] * zt; My[l, m] = mk[2][m, j, i] * zt; Mz[l, m] = mk[3][m, j, i] * zt
                 end
                 for m in 2:n1; Mx[m, m] -= mk[10][m, j, i]; My[m, m] -= mk[11][m, j, i]; Mz[m, m] -= mk[12][m, j, i]; end
@@ -1594,12 +2152,23 @@ function colblocks!(pr::TP)
             # rows of the four neighbours R: their centred differences take column P with weight s. Along x,
             # δR_x = −∂_xδu + (pXx − W) X + pXy-part in R_y, T from zX; along y the same with the roles of x and y swapped
             for nb in 1:4
+                if chd                                          # ch: R's rows through its bracket in P's profile
+                    ch_nbrows!(pr, chx, st, nb, j, i, Zm, Jx, Jy, Jz, T, Mx, My, Mz, cS, cR, cK, cL, hf)
+                    if mm
+                        face_rows!(Mx, My, Mz, cS)
+                        addgram_model!(B, Jx, Jy, Jz, Mx, My, Mz, pr.wf, cK, G6)
+                    else
+                        addgram!(B, Jx, Jy, Jz, wh, pr.wf)
+                    end
+                    continue
+                end
                 if nb <= 2                                      # nb 1: R = P + x̂ (P is R's left neighbour)
                     s = (nb == 1 ? -1 : 1) / (2pr.dx); ii = nb == 1 ? i + 1 : i - 1
                     for m in 1:n1
                         if 1 <= ii <= nx
                             cW[m] = pr.W[m, j, ii]; c1[m] = pr.pXx[m, j, ii]; c2[m] = pr.pXy[m, j, ii]
                             cT[m] = pr.zX[m, j, ii]; cV[m] = pr.vd[m, j, ii]
+                            sq && (cQa[m] = pr.lqa[m, j, ii]; cQb[m] = pr.lqb[m, j, ii])
                             fu && (cS[m] = pr.sf[m, j, ii]; cR[m] = pr.fr[m, j, ii]; cF[m] = pr.Fz[m, j, ii];
                                    cZx[m] = pr.zbx[m, j, ii]; cZy[m] = pr.zby[m, j, ii])
                             if mm
@@ -1610,6 +2179,7 @@ function colblocks!(pr::TP)
                         else
                             h = ii > nx ? 2 : 1
                             cW[m] = Wh[h][m, j]; c1[m] = Xxh[h][m, j]; c2[m] = Xyh[h][m, j]; cT[m] = zXh[h][m, j]; cV[m] = vdh[h][m, j]
+                            sq && (cQa[m] = qah[h][m, j]; cQb[m] = qbh[h][m, j])
                             fu && (cS[m] = sfh[h][m, j]; cR[m] = frh[h][m, j]; cF[m] = Fzh[h][m, j];
                                    cZx[m] = zbxh[h][m, j]; cZy[m] = zbyh[h][m, j])
                             if mm
@@ -1624,6 +2194,7 @@ function colblocks!(pr::TP)
                     for m in 1:n1
                         cW[m] = pr.W[m, jj, i]; c1[m] = pr.pYy[m, jj, i]; c2[m] = pr.pYx[m, jj, i]
                         cT[m] = pr.zY[m, jj, i]; cV[m] = pr.vd[m, jj, i]
+                        sq && (cQa[m] = pr.lqa[m, jj, i]; cQb[m] = pr.lqb[m, jj, i])
                         fu && (cS[m] = pr.sf[m, jj, i]; cR[m] = pr.fr[m, jj, i]; cF[m] = pr.Fz[m, jj, i];
                                cZx[m] = pr.zbx[m, jj, i]; cZy[m] = pr.zby[m, jj, i])
                         if mm
@@ -1643,7 +2214,8 @@ function colblocks!(pr::TP)
                 for f in 1:n1-1
                     vd = vt ? 0.5 * cV[f] : 0.0
                     for l in 1:n1
-                        Jz[l, f] = hf[f] * (T[l, f] + T[l, f+1]) - vd * (tx * (Jx[l, f] + Jx[l, f+1]) + ty * (Jy[l, f] + Jy[l, f+1]))
+                        Jz[l, f] = (sq ? cQa[f] * T[l, f] + cQb[f] * T[l, f+1] : hf[f] * (T[l, f] + T[l, f+1])) -
+                                   vd * (tx * (Jx[l, f] + Jx[l, f+1]) + ty * (Jy[l, f] + Jy[l, f+1]))
                     end
                 end
                 if fu                                           # R's faces (its δΔz does not involve P); the Cartesian
@@ -1677,6 +2249,116 @@ function colblocks!(pr::TP)
     end
     gcount(par, nfail[]) == 0 || error("colblocks!: a column block is not positive definite")
     return pr
+end
+
+"""
+ch, column blocks: coefficients of node m of column (j, i) on its own δz (Zm) and ζ (Zt): of R_x (cx0, cxζ), R_y, the
+Lorentz part of the vertical rows T (× a for the trapezoid, `ch_jvp!`) and of e^−u L (withM; the δu terms are lx, ly,
+−e L as before). δJ per unit δz from the slopes s_d of `herm3` (δD_x f ∋ (s_E − s_W)/(2dx) δz), per unit ζ (∂_z B_y,
+−∂_z B_x, 0).
+"""
+@inline function ch_own(pr::TP, st, m, j, i)
+    @inbounds begin
+        k = node(pr, m); dx2 = 2pr.dx; dy2 = 2pr.dy
+        e = buf(pr, :ch_e, pr.n1, pr.ny, pr.nx)[m, j, i]
+        dbx = buf(pr, :ch_dbx, size(pr.z)...)[k, j, i]; dby = buf(pr, :ch_dby, size(pr.z)...)[k, j, i]
+        bx = pr.Bx[k, j, i]; by = pr.By[k, j, i]; bz = pr.Bz[k, j, i]
+        s1 = chh(pr, st..., m, j, i, 1)[3]; s2 = chh(pr, st..., m, j, i, 2)[3]; s3 = chh(pr, st..., m, j, i, 3)[3]; s4 = chh(pr, st..., m, j, i, 4)[3]
+        J0x = (s3[3] - s4[3]) / dy2 / MU0; J0y = -(s1[3] - s2[3]) / dx2 / MU0; J0z = ((s1[2] - s2[2]) / dx2 - (s3[2] - s4[2]) / dy2) / MU0
+        Jζx = dby / MU0; Jζy = -dbx / MU0
+        L0x = e * (J0y * bz - J0z * by); L0y = e * (J0z * bx - J0x * bz); L0z = e * (J0x * by - J0y * bx)
+        Lζx = e * (Jζy * bz); Lζy = e * (-Jζx * bz); Lζz = e * (Jζx * by - Jζy * bx)
+        tf = pr.sq ? 1.0 : pr.a[m, j, i]
+        return (-(s1[1] - s2[1]) / dx2 + L0x, -(s3[1] - s4[1]) / dy2 + L0y, tf * L0z, Lζx, Lζy, tf * Lζz, L0x, L0y, L0z, Lζx, Lζy, Lζz)
+    end
+end
+
+"""ch, column blocks: x halos of what `ch_nbrows!` reads of the neighbours (their brackets toward the column: the E ones of
+the left halo, the W ones of the right), as `colblocks!` does (allocating, once per preconditioner)."""
+function ch_halos(pr::TP)
+    par = pr.par; E(A) = xhalo(par, A)[1]; W(A) = xhalo(par, A)[2]; ee = buf(pr, :ch_e, pr.n1, pr.ny, pr.nx)
+    sq = pr.sq; fu = faces(pr); mm = withM(pr)
+    return (kl = E(pr.chk[1]), kr = W(pr.chk[2]), e = xhalo(par, ee), a = xhalo(par, pr.a),
+            qa = sq ? xhalo(par, pr.lqa) : nothing, qb = sq ? xhalo(par, pr.lqb) : nothing,
+            sf = fu ? xhalo(par, pr.sf) : nothing, fr = fu ? xhalo(par, pr.fr) : nothing,
+            K = mm ? [xhalo(par, A) for A in (pr.bfx, pr.bfy, pr.bfz, pr.mal, pr.mcc, pr.mee)] : nothing)
+end
+
+"""
+ch, column blocks: the rows of neighbour nb of column P = (j, i) (1: R = P + x̂, 2: P − x̂, 3: P + ŷ, 4: P − ŷ) that depend on
+P's unknowns, through R's bracket in P's profile (direction d′ from R to P, sign σ = +1 for E, N): per node of R, `herm3`
+on P's profile at R's node height gives the parts of δf in P's unknowns, U_v = Σ cf e_l (δ ln P of the levels, slots ≥ 2)
+and Z_v = Σ cz Zm[:, l] for ln P and the two field components, so δD f ∋ σ (U_v + Z_v)/(2Δ) (`ch_jvp!`): level rows R_x,
+R_y (Jx, Jy), T, e^−u L (Mx … Mz), then R's vertical rows (Jz: trapezoid or the Simpson weights lqa, lqb of R) and, for
+the face models, R's faces (s_f, s_f/Δz_f; maps in cK; cS for `face_rows!`).
+"""
+function ch_nbrows!(pr::TP, chx, st, nb, j, i, Zm, Jx, Jy, Jz, T, Mx, My, Mz, cS, cR, cK, cL, hf)
+    n1, ny, nx, kc, nt = pr.n1, pr.ny, pr.nx, pr.kc, pr.nt; sq = pr.sq; fu = faces(pr); mm = withM(pr)
+    z, zh, U, uh, xh, yh, wh = st
+    xd = nb <= 2; dp = nb == 1 ? 2 : nb == 2 ? 1 : nb == 3 ? 4 : 3; σ = dp == 1 || dp == 3 ? 1.0 : -1.0
+    h2 = xd ? 2pr.dx : 2pr.dy
+    ii = nb == 1 ? i + 1 : nb == 2 ? i - 1 : i; jj = nb == 3 ? (j == ny ? 1 : j + 1) : nb == 4 ? (j == 1 ? ny : j - 1) : j
+    hs = !(1 <= ii <= nx); hh = ii > nx ? 2 : 1               # R in an x halo (2: right, 1: left)
+    ee = buf(pr, :ch_e, n1, ny, nx)
+    @inbounds for m in 1:n1
+        k = node(pr, m)
+        if hs
+            a = unsafe_trunc(Int, hh == 2 ? chx.kr[m, j] : chx.kl[m, j]); zz = zh[k, j, hh]
+            e = chx.e[hh][m, j]; ar = chx.a[hh][m, j]; bx = xh[k, j, hh]; by = yh[k, j, hh]; bz = wh[k, j, hh]
+            if m < n1
+                fu && (cS[m] = chx.sf[hh][m, j]; cR[m] = chx.fr[hh][m, j])
+                sq && (cL[m, 1] = chx.qa[hh][m, j]; cL[m, 2] = chx.qb[hh][m, j])
+            end
+            if mm
+                for c in 1:6; cK[m, c] = chx.K[c][hh][m, j]; end
+            end
+        else
+            a = unsafe_trunc(Int, pr.chk[dp][m, jj, ii]); zz = z[k, jj, ii]
+            e = ee[m, jj, ii]; ar = pr.a[m, jj, ii]; bx = pr.Bx[k, jj, ii]; by = pr.By[k, jj, ii]; bz = pr.Bz[k, jj, ii]
+            if m < n1
+                fu && (cS[m] = pr.sf[m, jj, ii]; cR[m] = pr.fr[m, jj, ii])
+                sq && (cL[m, 1] = pr.lqa[m, jj, ii]; cL[m, 2] = pr.lqb[m, jj, ii])
+            end
+            if mm
+                cK[m, 1] = pr.bfx[m, jj, ii]; cK[m, 2] = pr.bfy[m, jj, ii]; cK[m, 3] = pr.bfz[m, jj, ii]
+                cK[m, 4] = pr.mal[m, jj, ii]; cK[m, 5] = pr.mcc[m, jj, ii]; cK[m, 6] = pr.mee[m, jj, ii]
+            end
+        end
+        m == n1 && fu && (cS[m] = 1.0; cR[m] = 0.0)
+        hc = xd ? herm3(z, zh, U, uh, pr.By, yh, pr.Bz, wh, zz, a, nt, j, i, 0, nx, ny) :
+                  herm3(z, zh, U, uh, pr.Bx, xh, pr.Bz, wh, zz, a, nt, j, i, 0, nx, ny)
+        l = hc[1]; cf = hc[4]; czu = hc[5]; czp = hc[6]; czq = hc[7]
+        tf = sq ? 1.0 : ar; g = σ / h2
+        for r in 1:n1
+            zu = 0.0; zp = 0.0; zq = 0.0; uv = 0.0
+            for s in 1:4
+                n = chnode(l[s], kc); zr = Zm[r, n]
+                zu += czu[s] * zr; zp += czp[s] * zr; zq += czq[s] * zr
+                r == n && r >= 2 && (uv += cf[s])
+            end
+            # δJ: x step (0, −δD_x B_z, δD_x B_y), y step (δD_y B_z, 0, −δD_y B_x), δD f ∋ g (P part)/μ₀
+            Jvx = xd ? 0.0 : g * zq / MU0; Jvy = xd ? -g * zq / MU0 : 0.0; Jvz = (xd ? g : -g) * zp / MU0
+            Lx = e * (Jvy * bz - Jvz * by); Ly = e * (Jvz * bx - Jvx * bz); Lz = e * (Jvx * by - Jvy * bx)
+            Jx[r, m] = (xd ? -g * (uv + zu) : 0.0) + Lx; Jy[r, m] = (xd ? 0.0 : -g * (uv + zu)) + Ly; T[r, m] = tf * Lz
+            mm && (Mx[r, m] = Lx; My[r, m] = Ly; Mz[r, m] = Lz)
+        end
+    end
+    @inbounds for f in 1:n1-1
+        for l in 1:n1
+            Jz[l, f] = sq ? cL[f, 1] * T[l, f] + cL[f, 2] * T[l, f+1] : hf[f] * (T[l, f] + T[l, f+1])
+        end
+    end
+    if fu                                                       # R's faces (its δΔz does not involve P; no z̄ terms)
+        @inbounds for f in 1:n1-1
+            sh = 0.5 * cS[f]; r = cR[f]
+            for l in 1:n1
+                Jz[l, f] *= r
+                Jx[l, f] = sh * (Jx[l, f] + Jx[l, f+1]); Jy[l, f] = sh * (Jy[l, f] + Jy[l, f+1])
+            end
+        end
+        @inbounds for l in 1:n1; Jx[l, n1] = Jy[l, n1] = 0.0; end
+    end
+    return nothing
 end
 
 """Level rows (stored as columns) onto the faces in place: column f ← s_f (column f + column f+1)/2; column n1 zero."""
@@ -1862,10 +2544,13 @@ of the cut level. Weights and regularisation are set by `solve_tau`; `evaluate!`
 """
 function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0, S = nothing, mu = 1.0,
                   slant = (0.0, 0.0), balance = :vertical, precond = :fourier, klow = 8, mass = false, balance_model = :legacy,
-                  suppress_beta_star = 0.5, aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen)
+                  suppress_beta_star = 0.5, aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen,
+                  vertical_quadrature = :trapezoid, horizontal_derivative = :tau_surface)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in BALANCE_MODELS || error("tp_setup: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     beta_errors(balance_model, aniso_eps, beta_update)
+    operator_errors(vertical_quadrature, horizontal_derivative, mass, slant)
+    sq = vertical_quadrature == :simpson4; chd = horizontal_derivative == :common_height
     kc = argmin(abs.(lt .- logtau_cut)); n1 = nt - kc + 1
     zrel = z0[1:kc, :, :] .- z0[kc:kc, :, :]
     c = z0[kc, :, :]
@@ -1882,19 +2567,45 @@ function tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = -4.0
     fm = balance_model != :legacy; mm = balance_model in (:suppressed, :anisotropic)
     Z() = zeros(n1, ny, nx); N3() = zeros(nt, ny, nx); F() = fm ? Z() : zeros(0, 0, 0); G() = mm ? Z() : zeros(0, 0, 0)
     B() = beta_update == :consistent ? Z() : zeros(0, 0, 0)
+    Q() = sq ? Z() : zeros(0, 0, 0); C() = chd ? Z() : zeros(0, 0, 0)
+    P() = chd ? zeros(0, 0, 0) : Z()                  # the τ-surface Lorentz coefficients (px … zY; withM mk 1–9): not with ch
     pr = TP(par, S, tab, g, nt, kc, n1, ny, nx, dx, dy, LN10 .* lt, diff(LN10 .* lt), lT, Bx, By, Bz, zrel, N3(),
             N3(), N3(), N3(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(),
             ones(n1), ones(n1 - 1), zeros(n1), zeros(ComplexF64, 0, 0), zeros(ComplexF64, 0, 0), Float64[], s2,
-            zeros(ComplexF64, n1, NX * length(jr)), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), Z(), ones(n1, ny, nx),
+            zeros(ComplexF64, n1, NX * length(jr)), P(), P(), P(), P(), P(), P(), P(), P(), P(), ones(n1, ny, nx),
             Float64(mu), Float64(slant[1]), Float64(slant[2]), balance == :vertical, Z(), Z(),
             prec, zeros(0, 0, 0, 0), wk, zeros(0, 0, 0), 0.0, true, mass, Array{Float64,3}[],
             Dict{Symbol,Array{Float64,3}}(), kc, balance_model, (fm ? ones(n1, ny, nx) : zeros(0, 0, 0)),
-            F(), F(), F(), F(), F(), F(), F(), [G() for _ in 1:(mm ? 12 : 0)], G(), G(), G(), G(), G(), G(), G(), G(), G(), G(),
+            F(), F(), F(), F(), F(), F(), F(), [a <= 9 && chd ? zeros(0, 0, 0) : G() for a in 1:(mm ? 12 : 0)], G(), G(), G(), G(), G(), G(), G(), G(), G(), G(),
             Float64.((suppress_beta_star, aniso_p, aniso_beta_star, aniso_eps)),
-            beta_update == :consistent, B(), B(), B(), B(), ones(n1 - 1))
+            beta_update == :consistent, B(), B(), B(), B(), ones(n1 - 1),
+            sq, Q(), Q(), Q(), Q(), Q(), Q(), chd, [C() for _ in 1:(chd ? 4 : 0)], [0, 0])
     pr.bup && face_lbf!(pr)
     return pr, c
 end
+
+const VERTICAL_QUADRATURES = (:trapezoid, :simpson4)
+const HORIZONTAL_DERIVATIVES = (:tau_surface, :common_height)
+
+"""InvalidInput unless the operators are known (resolved, not :auto) and the new ones are on the τ axis with vertical
+columns (no slant)."""
+function operator_errors(vq, hd, mass, slant)
+    vq in VERTICAL_QUADRATURES || H.invalid("vertical_quadrature must be :trapezoid or :simpson4, got :$vq")
+    hd in HORIZONTAL_DERIVATIVES || H.invalid("horizontal_derivative must be :tau_surface or :common_height, got :$hd")
+    vq == :trapezoid && hd == :tau_surface && return nothing
+    mass && H.invalid("vertical_quadrature = simpson4 and horizontal_derivative = common_height are implemented on the log10 τ axis only")
+    Tuple(slant) == (0.0, 0.0) ||
+        H.invalid("vertical_quadrature = simpson4 and horizontal_derivative = common_height are not implemented for the inclined geometry")
+    return nothing
+end
+
+"""
+`vertical_quadrature = :auto` and `horizontal_derivative = :auto` (the default of the drivers and the embedded API):
+:simpson4 and :common_height for a run without a cut (k_c ≤ 2, as `resolve_reference`) on the τ axis with vertical
+columns, :trapezoid and :tau_surface otherwise (bit-identical to before). Given values as given.
+"""
+resolve_operator(v::Symbol, new::Symbol, old::Symbol, kc::Integer, mass::Bool, slant) =
+    v == :auto ? (kc <= 2 && !mass && Tuple(slant) == (0.0, 0.0) ? new : old) : v
 
 """InvalidInput unless `beta_update` is :frozen, or :consistent with the hybrid model (:anisotropic, aniso_eps > 0)."""
 function beta_errors(balance_model, aniso_eps, beta_update)
@@ -1925,11 +2636,16 @@ end
 reliability_factors(lt, kc, n1, ltc, p, rmin) =
     [rmin + (1 - rmin) / (1 + exp10(-p * ((lt[kc+f-1] + lt[kc+f]) / 2 - ltc))) for f in 1:n1-1]
 
-"""The reliability `R` (per face) on the rows of the evaluated weights: pr.rel = R, pr.wf ← wf R². Once per solve, after
-the weights are set."""
+"""R² of the ln P levels from the face factors R: max(R²_m−1, R²_m) (the faces of level m), 1 for slot 1 (the height)."""
+level_r2(R, n1) = [m == 1 ? 1.0 : max(R[m-1]^2, m < n1 ? R[m]^2 : 0.0) for m in 1:n1]
+
+"""The reliability `R` (per face) on the rows of the evaluated weights, pr.rel = R, pr.wf ← wf R², and on the regularisation
+of the ln P levels, ereg_m ← ereg_m / R²_m (`level_r2`; slot 1, the height, unchanged): a level whose rows weigh R² is held
+by a prior 1/R² times stronger, so that the ln P of unreliable levels, which the reliable rows of neighbouring columns
+reach through the common heights, do not take large, unconstrained steps. Once per solve, after the weights are set."""
 function reliability!(pr::TP, R)
     length(R) == pr.n1 - 1 || error("reliability!: $(length(R)) factors for $(pr.n1 - 1) faces")
-    pr.rel = copy(R); pr.wf = pr.wf .* R .^ 2
+    pr.rel = copy(R); pr.wf = pr.wf .* R .^ 2; pr.ereg = pr.ereg ./ level_r2(R, pr.n1)
     return pr
 end
 
@@ -2281,7 +2997,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    layer_scales = nothing, height_reference = :cut, balance_model = :legacy, suppress_beta_star = 0.5,
                    aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen, checkpoint = nothing,
                    resume = nothing, given_anchor = false, reliability = :none, reliability_logtau_c = -5.5,
-                   reliability_p = 3.0, reliability_min = 1e-6)
+                   reliability_p = 3.0, reliability_min = 1e-6, vertical_quadrature = :trapezoid,
+                   horizontal_derivative = :tau_surface, step_control = :cap)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in BALANCE_MODELS || H.invalid("solve_tau: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     beta_errors(balance_model, aniso_eps, beta_update)
@@ -2292,15 +3009,21 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     end
     height_reference in (:auto, :cut, :tau1) || error("solve_tau: height_reference must be :auto, :cut or :tau1, got :$height_reference")
     sw = precond == :switch; nsw = 0                 # nsw: the step after which :switch changed to column blocks
+    vq0 = vertical_quadrature; hd0 = horizontal_derivative; kc0 = argmin(abs.(lt .- logtau_cut))   # the cut level of tp_setup
+    vertical_quadrature = resolve_operator(vq0, :simpson4, :trapezoid, kc0, mass, slant)
+    horizontal_derivative = resolve_operator(hd0, :common_height, :tau_surface, kc0, mass, slant)
     pr, c = tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = logtau_cut, S = S, mu = mu, slant = slant,
                      balance = balance, precond = sw ? :block : precond, klow = klow, mass = mass, balance_model = balance_model,
                      suppress_beta_star = suppress_beta_star, aniso_p = aniso_p, aniso_beta_star = aniso_beta_star, aniso_eps = aniso_eps,
-                     beta_update = beta_update)
+                     beta_update = beta_update, vertical_quadrature = vertical_quadrature, horizontal_derivative = horizontal_derivative)
     sw = sw && pr.prec == :block                     # tp_setup falls back to :fourier where blocks are not possible
     sw && (pr.prec = :fourier)
     kc, n1 = pr.kc, pr.n1
     hr0 = height_reference; height_reference = resolve_reference(height_reference, kc)
     logf("height reference: $height_reference" * (hr0 == :auto ? " (auto: $(height_reference == :tau1 ? "no cut" : "a cut"), cut level $kc)" : ""))
+    (pr.sq || pr.ch || vq0 == :auto || hd0 == :auto) &&
+        logf("operators: vertical_quadrature $vertical_quadrature$(vq0 == :auto ? " (auto)" : ""), horizontal_derivative $horizontal_derivative$(hd0 == :auto ? " (auto)" : "")")
+    olog() = pr.ch ? @sprintf(" | neighbour heights outside: %d above the top, %d below the bottom", pr.nout...) : ""
     if resume !== nothing                            # a checkpoint of this solve: its frozen data, start heights and step state
         weights === nothing || H.invalid("solve_tau: resume carries its own weights; do not pass weights too")
         lnp_bound > 0 && H.invalid("solve_tau: resume is not implemented with lnp_bound > 0 (the box of the original start)")
@@ -2313,6 +3036,10 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     tstart = time()
     damping == :marquardt && (pr.prec == :fourier || sw) && error("solve_tau: damping = :marquardt needs precond = :block or :hybrid")
     mq = damping == :marquardt
+    sc0 = step_control; step_control = resolve_operator(sc0, :trust, :cap, kc0, mass, slant)
+    step_control in (:cap, :trust) || H.invalid("step_control must be :auto, :cap or :trust, got :$sc0")
+    trs = step_control == :trust; ntr = 0             # :trust: the caps' trust region raises μ D (damping = :reg) as :marquardt
+    (trs || sc0 == :auto) && logf("step control: $step_control$(sc0 == :auto ? " (auto)" : "")")
     Z() = zeros(n1, ny, nx)
     cut_dlnp != 0 && resume === nothing && (@views u[kc:nt, :, :] .+= cut_dlnp)   # boundary sensitivity: the cut pressure (and the start below it) × e^cut_dlnp
     uref = lnp_bound > 0 ? u[kc+1:nt, :, :] : nothing       # diagnostic box: every solved ln P within ±lnp_bound of the start
@@ -2349,13 +3076,13 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         pr.wc .*= horiz_weight
         Wtot = (2 * sum(pr.wc) + sum(pr.wf)) * ny * NX
     end
-    wf0 = copy(pr.wf)                                # info.weights: wf without the reliability
+    wf0 = copy(pr.wf); er0 = copy(pr.ereg)            # info.weights: wf and ereg without the reliability
     if rl
         reliability!(pr, rel.R)
         logf(@sprintf("reliability: logistic, log10 τ_c %.2f, p %.3g, R_min %.1e; face log10 τ, R²: %s", rel.par..., reliability_table(lt, kc, rel.R)))
     end
     fu && (Wtot = 3 * sum(pr.wf) * ny * NX)          # :full: three components on every face (with the reliability: Σ wf R²)
-    wts = (wc = copy(pr.wc), wf = wf0, ereg = copy(pr.ereg), kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
+    wts = (wc = copy(pr.wc), wf = wf0, ereg = er0, kc = kc, n1 = n1, NX = NX, ny = ny, H = copy(Hb), dz = copy(dzf))
     fu && (wts = merge(wts, (sf = copy(pr.sf),)))    # :full: the frozen face scales are part of Φ
     mm && (wts = merge(wts, (bfx = copy(pr.bfx), bfy = copy(pr.bfy), bfz = copy(pr.bfz), beta = copy(pr.beta))))
     pr.bup && (wts = merge(wts, (beta = copy(pr.beta0), beta_end = copy(pr.beta0), beta_update = :consistent)))
@@ -2367,7 +3094,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     resume === nothing || abs(Φ - resume.phi) <= 1e-10 * abs(resume.phi) ||
         H.invalid(@sprintf("solve_tau: Φ at the resumed state is %.15e, the checkpoint's %.15e: not this cube or objective", Φ, resume.phi))
     logf(@sprintf("start: cut at %s = %.2f (level %d, %d ln P levels + 1 height per column at level %d), Φ %.6e, RMS %.4e | %s | %s p1/p50/p99 %.1f / %.1f / %.1f km",
-                  axlab, lt[kc], kc, n1 - 1, pr.kref, Φ, sqrt(Φ / Wtot), bands(pr, lt, Hb, dzf), zlab, zq()...))
+                  axlab, lt[kc], kc, n1 - 1, pr.kref, Φ, sqrt(Φ / Wtot), bands(pr, lt, Hb, dzf), zlab, zq()...) * olog())
     blog(s) = pr.bup && logf(@sprintf("%s: ln β/β₀ p1/p50/p99 %.3g / %.3g / %.3g | w p1/p50/p99 %.3g / %.3g / %.3g", s, beta_stats(pr)...))
     blog("start (beta_update = consistent)")
     resume === nothing || logf(@sprintf("resume after step %d: Φ/Φ₀ %.6e (checkpoint %.6e), μ %.3g", resume.step, Φ / Φ0, resume.phi / Φ0, resume.lm_mu))
@@ -2400,7 +3127,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     end
     jx, jy, jz = Z(), Z(), Z()
     for s in steps+1:max_steps
-        t0 = time()
+        t0 = time(); gcn = Base.gc_num()                 # the step's allocations and GC time, logged
         wgrad!(pr, rhs); rhs .*= -1
         accepted = false; its = 0; rel = 0.0; α = 1.0; Φt = Inf; sc = 1.0; pred = NaN; jj = NaN
         cg_s = 0; tries_s = 0; ev_s = 0
@@ -2421,8 +3148,9 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
             jj = wnorm2(pr, jx, jy, jz)
             mu_ = gmax(par, maximum(abs, @view δ[2:end, :, :])); mc = gmax(par, maximum(abs, @view δ[1, :, :]))
             sc = min(1.0, du_cap / mu_, dc_cap / mc)
-            if mq && sc < cap_frac && tries < 8           # the step leaves the trust region set by the caps: damp more
-                μ = max(4μ, mlm_min)
+            if (mq || trs) && sc < cap_frac && tries < 8  # the step leaves the trust region set by the caps: damp more
+                μ = max(4μ, mq ? mlm_min : 1.0)
+                ntr += 1
                 continue
             end
             αf = feas ? feas_scale(pr, u, δ) : Inf          # fraction to the EOS-table boundary (ln P)
@@ -2474,7 +3202,9 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         dzmax = α * gmax(par, maximum(abs, @view δ[1, :, :]))
         nsmall = dec < rtol ? nsmall + 1 : 0
         logf(@sprintf("step %2d: Φ/Φ₀ %.3e (ΔΦ/Φ %.2e, predicted %.2e, model %.2e, ρ %.2f), RMS %.4e | CG %d its (rel %.1e, tol %.1e; step %d its in %d solves, %d evaluations), α %.3g (cap scale %.3g, feasible %.3g), μ next %.3g, max|δc| %.1f km | %s p1/p50/p99 %.1f / %.1f / %.1f km | %.1f s",
-                      s, Φ / Φ0, dec, pred, model, ρg, sqrt(Φ / Wtot), its, rel, tol_k, cg_s, tries_s, ev_s, α, sc, αf, μ, dzmax / 1e3, zlab, zq()..., time() - t0))
+                      s, Φ / Φ0, dec, pred, model, ρg, sqrt(Φ / Wtot), its, rel, tol_k, cg_s, tries_s, ev_s, α, sc, αf, μ, dzmax / 1e3, zlab, zq()..., time() - t0) *
+             @sprintf(" (alloc %.1f MB, gc %.2f s)", Base.GC_Diff(Base.gc_num(), gcn).allocd / 2^20, Base.GC_Diff(Base.gc_num(), gcn).total_time / 1e9) *
+             olog())
         tsteps += time() - t0
         blog(@sprintf("step %2d", s))
         if sw && nsw == 0 && pr.prec == :fourier && pfl[] == :maxit       # the Fourier solve stopped at its limit
@@ -2523,7 +3253,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         end
     end
     pr.ereg = ereg0; pr.mlm = 0.0
-    logf("end: " * bands(pr, lt, Hb, dzf))
+    logf("end: " * bands(pr, lt, Hb, dzf) * olog())
     bchk = nothing
     if pr.bup                                        # the weights at the end against those of the start, at the returned state
         wts = merge(wts, (beta_end = copy(pr.beta),)); bchk = beta_check(pr)
@@ -2559,7 +3289,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     logf(@sprintf("work: steps %d CG its in %d solves (%d A, %d M⁻¹ applications), %d evaluations + %d restorations, %.1f s; qualification %d CG (%d A, %d M⁻¹), %.1f s; final diagnostic %d CG (%d A), %.1f s%s; total %.1f s",
                   w.cg, w.solves, w.aprod, w.minv, w.evals, w.restores, w.step_s, w.qual_cg, w.qual_aprod, w.qual_minv, w.qual_s,
                   w.final_cg, w.final_aprod, w.final_s, fin_its == 0 && qinfo !== nothing && qinfo.step == steps ? " (reused the stop check)" : "",
-                  w.total_s))
+                  w.total_s) * (trs ? @sprintf("; %d solves repeated with more damping (step_control trust)", ntr) : ""))
     return u, copy(pr.z), Φ0, Φ, steps, kc, info
 end
 
