@@ -103,7 +103,8 @@ it (the default `polish = 0` usually does) has no such derivative, and an abnorm
 `on_not_stationary` decides: `:error` (default) refuses, since the cotangents would be wrong (errors of order one, signs
 included, on the test fixtures); `:warn` returns them with a warning, `:ignore` silently (diagnostics only). Set
 `polish ≥ 3` in the Poisson options of a solve whose adjoint is wanted. The Poisson τ options that change the objective
-(`horiz_weight ≠ 1`, `lnp_bound`, `cut_dlnp`) are refused: the adjoint differentiates Φ without them.
+(`horiz_weight ≠ 1`, `lnp_bound`, `cut_dlnp`, `balance_model ≠ :legacy`) are refused: the adjoint differentiates Φ without
+them; so is `height_reference = :tau1` (the adjoint's unknowns are those of the cut; :auto records with the cut).
 """
 function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_not_stationary::Symbol = :error,
                            out::Union{Nothing,EquilibriumAdjoint} = nothing, kw...)
@@ -119,9 +120,11 @@ function adjoint_embedded!(ws::EmbeddedWorkspace, bar::EquilibriumCotangent; on_
         if gn_mode(ws.mode)
             o = ws.poisson isa PoissonMassOptions ? ws.poisson.opts : ws.poisson
             changed = [n for (n, on) in (("horiz_weight", o.horiz_weight != 1), ("lnp_bound", o.lnp_bound > 0),
-                                         ("cut_dlnp", o.cut_dlnp != 0)) if on]
+                                         ("cut_dlnp", o.cut_dlnp != 0), ("balance_model = $(o.balance_model)", o.balance_model != :legacy)) if on]
             isempty(changed) || invalid("the recorded solve used $(join(changed, ", ")), which change the objective the " *
                                         "adjoint differentiates; it has no adjoint")
+            o.height_reference in (:cut, :auto) || invalid("the recorded solve used height_reference = $(o.height_reference); the " *
+                                                  "adjoint takes the cut height as the unknown (height_reference = :cut)")
         end
         for nm in COTANGENT_FIELDS
             a = getfield(bar, nm)

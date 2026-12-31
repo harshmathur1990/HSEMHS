@@ -127,6 +127,20 @@ const CONFIG_SCHEMA = [
         "horiz_weight" => 1.0,         # ltau/logm: factor on the horizontal weights of Φ (sensitivity tests; E unchanged)
         "lnp_bound" => 0.0,            # ltau/logm: > 0 keeps every solved ln P within ± this of the start (diagnostic)
         "cut_dlnp" => 0.0,             # ltau/logm: added to the start ln P on the cut level and below (diagnostic)
+        "balance_model" => "legacy",   # ltau/logm: legacy | full | suppressed | anisotropic
+        "suppress_beta_star" => 0.5,   # ltau/logm: suppressed balance β* (Lorentz force × (β/β*)² below it)
+        "aniso_beta_star" => 0.135,    # ltau/logm: anisotropic balance parameters (β*, p, ε)
+        "aniso_p" => 0.62,
+        "aniso_eps" => 0.0,
+        "beta_update" => "frozen",     # ltau/logm: face β of anisotropic: frozen at the start | consistent (with ln P; hybrid only)
+        "height_reference" => "auto",  # ltau/logm: auto (tau1 without a cut, else cut) | cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
+        "reliability" => "none",       # ltau: none | logistic (hybrid only): face rows × R_f of log10 τ (R_min + (1 − R_min)/(1 + 10^(−p (log τ − log τ_c))))
+        "reliability_logtau_c" => -5.5,
+        "reliability_p" => 3.0,
+        "reliability_min" => 1e-6,
+        "start_file" => "",            # ltau/logm: start from an earlier output of the same cube (ln P on every level incl. the cut, heights)
+        "checkpoint_every" => 0,       # ltau/logm: write <output stem>.ckpt.h5 after every N-th accepted step (0: off)
+        "resume" => false,             # ltau/logm: start_file is a checkpoint: continue its solve (same Φ, step count, μ)
     ],
     "tau_grid" => [                  # column-hse-ltau, mhs-poisson-ltau and the logm modes
         "align" => "ptot",             # ptot: P + B²/2μ₀ equal at one height; none: z = 0 at log10 τ (logm: log10 m) = 0 per column
@@ -266,8 +280,15 @@ end
 load_config(path::AbstractString) = parse_config(read(path, String); path = path)
 
 """Keys added after configs were hashed: part of the hash only when set to a non-default value."""
-const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp"]),
+const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp",
+                                                "balance_model", "suppress_beta_star", "aniso_beta_star", "aniso_p", "aniso_eps", "beta_update", "height_reference", "start_file",
+                                                "checkpoint_every", "resume", "reliability", "reliability_logtau_c", "reliability_p",
+                                                "reliability_min"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
+
+"""Values hashed like the default (skipped): "cut" was the default of height_reference before "auto", so configs that set
+it keep their hashes (auto and cut give the same solve wherever there is a cut)."""
+const HASH_AS_DEFAULT = Dict("poisson.height_reference" => ("cut",))
 
 """SHA-256 of the canonical parsed config, excluding keys irrelevant to restart identity."""
 function config_hash(cfg::Config)
@@ -277,7 +298,8 @@ function config_hash(cfg::Config)
         nt = cfg.sections[sec]
         for (k, default) in entries
             "$sec.$k" in excl && continue
-            (sec == "view" || "$sec.$k" in HASH_IF_SET) && getfield(nt, Symbol(k)) == default && continue   # hashes of earlier configs unchanged
+            v = getfield(nt, Symbol(k))
+            (sec == "view" || "$sec.$k" in HASH_IF_SET) && (v == default || v in get(HASH_AS_DEFAULT, "$sec.$k", ())) && continue   # hashes of earlier configs unchanged
             print(io, sec, ".", k, "=", repr(getfield(nt, Symbol(k))), "\n")
         end
     end

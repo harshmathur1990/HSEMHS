@@ -99,6 +99,17 @@ Base.@kwdef struct PoissonTauOptions
     lnp_bound::Float64 = 0.0          # > 0: every solved ln P kept within ± this of the start (diagnostic box; 0 = none)
     cut_dlnp::Float64 = 0.0           # added to ln P of the start on the cut level and below (boundary-pressure sensitivity)
     polish::Int = 0                   # Newton steps (exact Hessian) after the solve, to the stationary point the adjoint differentiates
+    balance_model::Symbol = :legacy   # :legacy | :full | :suppressed | :anisotropic
+    suppress_beta_star::Float64 = 0.5 # suppressed balance: β*
+    aniso_beta_star::Float64 = 0.135  # anisotropic balance: β*, p, ε
+    aniso_p::Float64 = 0.62
+    aniso_eps::Float64 = 0.0
+    beta_update::Symbol = :frozen     # face β of the weighted models: :frozen at the start | :consistent (hybrid only)
+    height_reference::Symbol = :auto  # :auto (:tau1 without a cut, else :cut; PoissonTau.resolve_reference) | :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
+    reliability::Symbol = :none       # :none | :logistic (hybrid only, τ axis): face rows × R_f of the axis (PoissonTau module header)
+    reliability_logtau_c::Float64 = -5.5
+    reliability_p::Float64 = 3.0
+    reliability_min::Float64 = 1e-6
 end
 
 """
@@ -224,9 +235,13 @@ function option_errors(o::PoissonZOptions, z::AbstractVector)
     return e
 end
 
-option_errors(o::PoissonMassOptions, lm::AbstractVector, mu = 1.0) = option_errors(o.opts, lm, mu; cutname = "logm_cut", axname = "log10 m_LOS")
+option_errors(o::PoissonMassOptions, lm::AbstractVector, mu = 1.0; kw...) =
+    option_errors(o.opts, lm, mu; cutname = "logm_cut", axname = "log10 m_LOS", mass = true, kw...)
 
-function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutname = "logtau_cut", axname = "log10 τ_LOS")
+"""`slanted`: the view is the inclined geometry with μ < 1 (`slant` ≠ (0, 0)), which the face balance models refuse;
+`mass`: the axis is log10 m (the reliability is refused there)."""
+function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutname = "logtau_cut", axname = "log10 τ_LOS",
+                       slanted::Bool = false, mass::Bool = false)
     e = solver_errors(String[], o)
     push_if!(e, o.cut_frame in (:vertical, :los), "poisson cut_frame must be :vertical or :los, got :$(o.cut_frame)")
     o.cut_frame in (:vertical, :los) || return e
@@ -251,6 +266,32 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, o.polish >= 0, "poisson polish must be ≥ 0")
     push_if!(e, o.damping in (:reg, :marquardt), "poisson damping must be :reg or :marquardt, got :$(o.damping)")
     push_if!(e, o.damping != :marquardt || o.precond in (:block, :hybrid), "poisson damping = :marquardt needs precond :block or :hybrid")
+    push_if!(e, o.balance_model in (:legacy, :full, :suppressed, :anisotropic),
+             "poisson balance_model must be :legacy, :full, :suppressed or :anisotropic, got :$(o.balance_model)")
+    if o.balance_model in (:full, :suppressed, :anisotropic)      # first version of the face balance models
+        b = o.balance_model
+        push_if!(e, !slanted, "poisson balance_model = :$b is not implemented for the inclined geometry with mu < 1 (plane_parallel is)")
+        push_if!(e, o.polish == 0, "poisson balance_model = :$b is not implemented with polish > 0")
+        push_if!(e, o.horiz_weight == 1, "poisson balance_model = :$b is not implemented with horiz_weight ≠ 1")
+    end
+    push_if!(e, isfinite(o.suppress_beta_star) && o.suppress_beta_star > 0, "poisson suppress_beta_star must be finite and > 0")
+    push_if!(e, isfinite(o.aniso_beta_star) && o.aniso_beta_star > 0, "poisson aniso_beta_star must be finite and > 0")
+    push_if!(e, isfinite(o.aniso_p) && o.aniso_p > 0, "poisson aniso_p must be finite and > 0")
+    push_if!(e, isfinite(o.aniso_eps) && o.aniso_eps >= 0, "poisson aniso_eps must be finite and ≥ 0")
+    push_if!(e, o.beta_update in (:frozen, :consistent), "poisson beta_update must be :frozen or :consistent, got :$(o.beta_update)")
+    push_if!(e, o.beta_update != :consistent || (o.balance_model == :anisotropic && o.aniso_eps > 0),
+             "beta_update = consistent is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
+    push_if!(e, o.height_reference in (:auto, :cut, :tau1), "poisson height_reference must be :auto, :cut or :tau1, got :$(o.height_reference)")
+    push_if!(e, o.height_reference != :tau1 || o.polish == 0, "poisson height_reference = :tau1 is not implemented with polish > 0")
+    push_if!(e, o.reliability in (:none, :logistic), "poisson reliability must be :none or :logistic, got :$(o.reliability)")
+    if o.reliability == :logistic
+        push_if!(e, o.balance_model == :anisotropic && o.aniso_eps > 0,
+                 "reliability is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
+        push_if!(e, !mass, "reliability is implemented on the log10 τ axis only (log τ is not the fixed axis of the mass modes)")
+        push_if!(e, isfinite(o.reliability_logtau_c), "poisson reliability_logtau_c must be finite")
+        push_if!(e, isfinite(o.reliability_p) && o.reliability_p > 0, "poisson reliability_p must be finite and > 0")
+        push_if!(e, 0 < o.reliability_min <= 1, "poisson reliability_min must be in (0, 1]")
+    end
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
     kc, n = cut_levels(o, lt, mu)
     push_if!(e, kc >= 2, "$at selects the top level; the cut must leave at least one fixed level above it")
@@ -560,7 +601,8 @@ function prepare_embedded(comm::MPI.Comm, mode::Symbol; axis, x, y, eos, g, colu
         if poisson_mode(mode)
             want = height_mode(mode) ? PoissonZOptions : mass_mode(mode) ? PoissonMassOptions : PoissonTauOptions
             poisson isa want || invalid("mode :$mode takes poisson::$want")
-            append!(errs, height_mode(mode) ? option_errors(poisson, ax) : option_errors(poisson, ax, view.mu))
+            append!(errs, height_mode(mode) ? option_errors(poisson, ax) :
+                          option_errors(poisson, ax, view.mu; slanted = slant(view) != (0.0, 0.0)))
         else
             poisson === nothing || invalid("mode :$mode takes no poisson options")
         end
@@ -614,18 +656,41 @@ follow from (T, nₑ) through the EOS at every level, with no hydrostatic integr
 `res.ne` is then exactly the given nₑ; on the τ grid the heights are ∫ μ dτ/χ₅₀₀, gauged as usual.
 `start` (mhs-poisson-ltau, -logm): `:column_hse` (default) starts the solved region from the column HSE; `:previous` from the
 last valid solution of this workspace, corrected by the change of the column HSE (warm start for inversion loops,
-HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none. `status.stats["start"]` records which was used.
+HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE when there is none; `:given` from
+`start_state` = (lnP = ln P, z = heights [m]) on the slab, (vertical, y, x), e.g. an earlier output of the same cube
+(`[poisson] start_file`): ln P on every level (so the fixed cut pressure is the given one) and the heights above and at
+the cut (slot 1: z at the cut or at the τ = 1 level, `height_reference`; the heights below follow from ln P). The column
+HSE still runs (stats, the next warm start); weights are formed at the given start as at any other. Forward only: not
+with `record = true` (the adjoint and tangent differentiate the column-HSE start). `status.stats["start"]` records which was used.
+`checkpoint`, `resume` (mhs-poisson-ltau, -logm; forward only): passed to `PoissonTau.solve_tau` (checkpoint = (every, stop,
+write), the writer called collectively with the solver state every `every` steps and at a stop file; resume = such a state,
+with `start = :given` and start_state.lnP = its u: the solve continues the checkpointed one, same Φ and step count; not with
+polish > 0). A solve ended by the stop file has reason :user_stop (status max_iter; the driver exits 0).
 """
 function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx = nothing, By = nothing, Bz = nothing;
-                         start::Symbol = :column_hse, lnne = nothing, record::Bool = false)
+                         start::Symbol = :column_hse, start_state = nothing, lnne = nothing, record::Bool = false,
+                         checkpoint = nothing, resume = nothing)
     t0 = time()
     end_record!(ws)                                                   # any solve ends the previous record
     par = ws.par; b = par.block; shp = (length(ws.axis), b.ny, b.nx)
     colt = ws.mode in (:column_hse_ltau, :column_hse_logm)
     needB = lnne === nothing && (poisson_mode(ws.mode) || (colt && ws.column.align == "ptot"))
     inputs = agree(par.comm, "solve_embedded!($(ws.mode)) input") do
-        start in (:column_hse, :previous) || invalid("start must be :column_hse or :previous, got :$start")
+        start in (:column_hse, :previous, :given) || invalid("start must be :column_hse, :previous or :given, got :$start")
         start == :column_hse || gn_mode(ws.mode) || invalid("start = :$start applies to mhs-poisson-ltau and -logm only")
+        (start == :given) == (start_state !== nothing) || invalid("start = :given goes with start_state = (lnP, z), and only with it")
+        checkpoint === nothing && resume === nothing || gn_mode(ws.mode) || invalid("checkpoint and resume apply to mhs-poisson-ltau and -logm only")
+        resume === nothing || start == :given || invalid("resume needs start = :given with start_state.lnP = the checkpoint's ln P")
+        resume === nothing || ws.poisson.polish == 0 || invalid("resume is not implemented with polish > 0")
+        (checkpoint === nothing && resume === nothing) || !record || invalid("checkpoint and resume are forward only: no record = true")
+        if start == :given
+            record && invalid("start = :given is forward only: no record = true (the adjoint and tangent differentiate the column-HSE start)")
+            for nm in (:lnP, :z)
+                a = getproperty(start_state, nm)
+                size(a) == shp || invalid("start_state.$nm has size $(size(a)); this rank's slab is $shp (vertical, y, x)")
+                all(isfinite, a) || invalid("start_state.$nm has non-finite values")
+            end
+        end
         size(lnT) == shp || invalid("lnT has size $(size(lnT)); this rank's slab is $shp (vertical, y, x)")
         all(isfinite, lnT) || invalid("lnT has non-finite values")
         if lnne !== nothing
@@ -670,7 +735,8 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
         res.Pgas_start .= res.Pgas
         kc = cut_levels(ws.poisson, ws.axis, ws.view.mu)[1]
         col = (res.lnP[kc:end, :, :], res.z[kc, :, :])                 # this column HSE, for the next warm start
-        st.valid && poisson_ltau!(ws, lT, bx, by, bz, st; warm = start == :previous ? ws.warm : nothing, rec = rec)
+        st.valid && poisson_ltau!(ws, lT, bx, by, bz, st; warm = start == :previous ? ws.warm : nothing, rec = rec,
+                                  given = start_state, checkpoint = checkpoint, resume = resume)
     end
     st.valid && check_fields!(ws, st)
     if gn_mode(ws.mode) && st.valid                                   # an invalid solve keeps the earlier warm start
@@ -934,18 +1000,25 @@ function column_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; rec = nothing)
 end
 
 """Gauss–Newton solve on the τ or mass grid from the column-HSE start in ws.res (or a warm start on top of it: `warm` =
-(ln P on levels k_c…, cut heights) of a previous solution and of its column HSE, PoissonTau.warm_start!); gauged
-afterwards (mean z(τ = 1) = 0)."""
-function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing)
+(ln P on levels k_c…, cut heights) of a previous solution and of its column HSE, PoissonTau.warm_start!; or the
+`given` start (lnP, z), in place of the column HSE); gauged afterwards (mean z(τ = 1) = 0)."""
+function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing, given = nothing,
+                       checkpoint = nothing, resume = nothing)
     par = ws.par; res = ws.res; o = ws.poisson; lt = ws.axis
     u0 = copy(res.lnP); z0 = res.z
-    if warm !== nothing
+    if given !== nothing                                               # ln P on every level, the heights at and above the cut
+        u0 .= given.lnP; z0 = copy(given.z)
+    elseif warm !== nothing
         z0 = copy(res.z)
         PoissonTau.warm_start!(u0, z0, cut_levels(o, lt, ws.view.mu)[1], warm...)
     end
     rec === nothing || (rec.u_start .= u0; rec.z_start .= z0; rec.z_column .= res.z)   # the state solve_tau starts from
     us = copy(u0); zs = copy(z0)                                       # solve_tau updates its start ln P in place
-    st.stats["start"] = warm === nothing ? "column_hse" : "previous"
+    kc0 = cut_levels(o, lt, ws.view.mu)[1]
+    # :auto resolves to :cut for a recorded solve and with polish (the adjoint, tangent and polish take the cut unknown)
+    hr = o.height_reference == :auto && (rec !== nothing || o.polish > 0) ? :cut : PoissonTau.resolve_reference(o.height_reference, kc0)
+    st.stats["height_reference"] = String(hr)
+    st.stats["start"] = resume !== nothing ? "resume" : given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
     u, z, Φ0, Φ, steps, kc, info = PoissonTau.solve_tau(par, ws.eos, ws.g, lt, lT, bx, by, bz, u0, z0,
                                                         ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), max_steps = o.max_steps,
                                                         rtol = o.rtol, n_consec = o.n_consec, cg_maxit = o.cg_maxit,
@@ -957,7 +1030,14 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         eta_max = o.eta_max, precond = o.precond, klow = o.klow, damping = o.damping,
                                                         qual_maxit = o.qual_maxit, horiz_weight = o.horiz_weight,
                                                         lnp_bound = o.lnp_bound, cut_dlnp = o.cut_dlnp,
-                                                        mass = mass_mode(ws.mode), layer_scales = ws.layer_scales)
+                                                        mass = mass_mode(ws.mode), layer_scales = ws.layer_scales,
+                                                        height_reference = hr, balance_model = o.balance_model,
+                                                        suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
+                                                        aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps,
+                                                        beta_update = o.beta_update, checkpoint = checkpoint, resume = resume,
+                                                        given_anchor = given !== nothing, reliability = o.reliability,
+                                                        reliability_logtau_c = o.reliability_logtau_c,
+                                                        reliability_p = o.reliability_p, reliability_min = o.reliability_min)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

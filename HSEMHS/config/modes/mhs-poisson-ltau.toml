@@ -24,6 +24,9 @@ logtau_cut = -4.0                 # vertical depth of the cut (cut_frame = "vert
 # lm = "gain"
 # forcing = "ew"
 # precond = "switch"
+# height_reference = "tau1"      # the height unknown of a column at log10 τ = 0 instead of at the cut (same Φ, another solver path)
+# balance_model = "legacy"       # legacy | full (3-vector balance on the faces; vertical columns, no polish; precond fourier recommended, block/hybrid/switch accepted) | suppressed (suppress_beta_star) | anisotropic (aniso_beta_star, aniso_p, aniso_eps), with the limits of full
+# start_file = ""                # start from an earlier output of the same cube (its ln P, cut pressure included, and heights)
 
 # [view]                          # line of sight (default: vertical, mu = 1); see Configuration in the manual
 # mu = 0.3

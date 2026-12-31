@@ -44,6 +44,14 @@ include("test_los_field.jl")
 include("test_block.jl")
 include("test_warm.jl")
 include("test_logm.jl")
+include("test_height_reference.jl")
+include("test_start_file.jl")
+include("test_balance_full.jl")
+include("test_balance_models.jl")
+include("test_beta_consistent.jl")
+include("test_checkpoint.jl")
+include("test_height_auto.jl")
+include("test_reliability.jl")
 include("test_adjoint.jl")
 
 # multi-rank tests: the same checks on 2, 4 and 6 ranks
@@ -84,5 +92,10 @@ include("test_adjoint.jl")
             end
             @test ok
         end
+        cscript = joinpath(@__DIR__, "mpi", "mpi_checkpoint.jl")       # checkpoint + resume of the driver on 2 ranks
+        ok = MPI.mpiexec() do exe
+            success(pipeline(`$exe -n 2 $(Base.julia_cmd()) --project=$proj -t 2 $cscript`; stdout = stdout, stderr = stderr))
+        end
+        @test ok
     end
 end
