@@ -118,8 +118,41 @@ to `mhs-poisson-z`.
 | `aniso_beta_star`, `aniso_p`, `aniso_eps` | `0.135`, `0.62`, `0.0` | τ, m | β*, p and ε of the `anisotropic` balance. |
 | `beta_update` | `"frozen"` | τ, m | Plasma β of the faces in the `anisotropic` weights. `frozen`: from the start (2μ₀ P̄/(B²)‾ with the arithmetic mean of P of the two levels) and kept fixed. `consistent` (hybrid only: `balance_model = "anisotropic"` with `aniso_eps` > 0; otherwise refused): from the current pressure at every evaluation, 2μ₀ √(P_k P_k+1)/(B²)‾ (the geometric mean; at the start it differs from the frozen value by ln cosh(Δln P/2) in ln β), with its derivative in the Jacobian; the field direction and the face scales stay those of the start. Each step logs the 1/50/99 % quantiles of ln β/β_start and of w, the end Φ with β frozen at the result and at the start. Reusing the weights of a solve (`weights`) needs the same `beta_update`. |
 | `start_file` | `""` | τ, m | Start the solve from an earlier output of these modes for the same cube (same axis to 10⁻⁹, x, y and view; the path as given, like `input.file`), e.g. to rerun with another `logtau_cut` from a converged solution: ln P on every level from the file, so the fixed pressure at the (new) cut is the file's, and the heights at and above the cut from its `z_m` (those below follow from ln P). T and B come from the input as usual; the weights of Φ are formed at this start. Not with the adjoint or tangent (forward only). |
+| `checkpoint_every` | `0` | τ, m | After every this many accepted steps write the checkpoint `<output stem>.ckpt.h5` (0: off). See [Checkpoint, stop and resume](#checkpoint-stop-and-resume). |
+| `resume` | `false` | τ, m | `start_file` is a checkpoint: continue its solve (same objective, step count and damping) instead of starting a new one from its state. |
 
 The faster settings used for the benchmarks are `lm = "gain"`, `forcing = "ew"`, `precond = "switch"`.
+
+### Checkpoint, stop and resume
+
+`mhs-poisson-ltau` and `mhs-poisson-logm` write nothing until the solve ends. With `checkpoint_every = N` the solve
+writes, after every N-th accepted step, the checkpoint `<output stem>.ckpt.h5` (`out.h5` → `out.ckpt.h5`): the output
+of the mode at that state (the same datasets and gauge as the final output, `stop_reason = "checkpoint"`, so it is a
+valid `start_file`) plus a group `/checkpoint` with what a resume needs: ln P of every level (`lnP`, not rounded through
+`Pgas`), the unknown heights `c` and the heights above the cut relative to it (`zrel`, not gauged), the weights of Φ
+(`wc`, `wf`, `ereg`), the layer scales (`H`, `dz`) and, for the face models, the frozen face data (`sf`, `bfx`, `bfy`,
+`bfz`, `beta`; β of the start with `beta_update = "consistent"`). Attributes `ckpt_*` hold the step, Φ, Φ₀, the damping
+μ, the counters of the stop rules, the cut and reference levels, the grid and every `[poisson]` setting
+(`ckpt_opt_*`), with `config_hash` and `wall_time`. The file is written collectively to `<…>.ckpt.h5.tmp` and renamed:
+only the latest checkpoint is kept, always complete. On a 561 × 561 × 251 τ cube (cut at −4, legacy) a checkpoint is
+7.2 GB (the output 6.3 GB plus ln P), written in about 10 s; the face models add five face arrays (about 2 GB). A run refuses to start when its checkpoint file exists, unless it resumes from that
+file or `run.overwrite = true`.
+
+Stop: create the file `<output>.stop` (`out.h5.stop`). Rank 0 tests for it at the end of every accepted step; the solve
+then stops (`stop_reason = "user_stop"`, no final stationarity solve), writes a checkpoint and the normal output,
+removes the stop file and exits 0. A stop file that exists at the start stops the run after its first step.
+
+Resume: `start_file = "out.ckpt.h5"` with `resume = true` continues the checkpointed solve. It starts from the exact
+ln P and heights of the checkpoint, takes its objective data instead of forming new weights at that state, its
+damping μ and stop-rule counters, and continues the step count (`max_steps` counts all steps, so raise it to go
+further); `phi_start` is the original start's, and the output has `resumed_after_step`. The resumed solve minimises the
+same Φ and takes the same steps as an uninterrupted run (bitwise on the same ranks and threads; the work counters cover
+the resumed part only). It is refused (exit 4) when the file is not a checkpoint of this mode, lacks objective data of
+the balance model, or differs from the run in axis, x, y, view, T, B, EOS table, g or a setting of the objective
+(`logtau_cut`/`logm_cut`, `cut_frame`, `balance_model` and its parameters, `beta_update`, `height_reference`,
+`horiz_weight`, `cut_dlnp`, `lnp_bound`, `polish`), or when Φ at the checkpointed state is not the checkpoint's. Other
+`[poisson]` settings may differ (logged): they change the solver path, not Φ. Without `resume` a checkpoint is an
+ordinary `start_file`: a new solve from that state with weights formed there.
 
 ## `[view]`
 

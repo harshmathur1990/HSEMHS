@@ -71,6 +71,14 @@
 # `addgram_modelb!`); the Fourier rows keep its ln β–ln β diagonal α′²|P⊥r̃|² + e′²|P⊥G̃|² as layer medians on the face
 # mean of δu (`model_bdiag`), not the cross terms with (δr̃, δM̃). Each step logs p1/p50/p99 of ln β/β₀ and w; the end, Φ
 # with β frozen at the returned state and at the start (`beta_check`: the solver lowering w rather than the residual).
+#
+# Checkpoint and resume (`checkpoint`, `resume` of `solve_tau`): after every N-th accepted step (and when the stop file
+# exists, tested on rank 0 at the end of every accepted step) the solver hands its state to a writer: u (ln P of every
+# level), the slot-1 heights c, the heights above the cut relative to the cut (zrel), the frozen objective data (`wts`:
+# wc, wf, ereg, the layer scales H, Δz, and sf, b_f, β₀ of the face models) and the step state (step, Φ, Φ₀, μ, the
+# consecutive-step counts of both stop rules, the forcing tolerance, the :switch step). Resumed from that state the
+# solve evaluates the same Φ at the same (u, c) and continues the step count: the same steps as without the break, to
+# round-off (bitwise on the same ranks and threads). The stop-file test is a stat on rank 0 and one reduction per step.
 module PoissonTau
 
 using MPI, FFTW, LinearAlgebra, Printf, HDF5
@@ -2097,6 +2105,10 @@ function check_weights(w, n1, kc, NX, ny, sf = nothing; field = false, bup = fal
     return nothing
 end
 
+"""Whether the stop file `path` exists ("" = none): rank 0 tests it (access(2), no allocation), every rank gets the answer."""
+stop_requested(par, path::AbstractString) =
+    !isempty(path) && gcount(par, rank0(par) && ccall(:access, Cint, (Cstring, Cint), path, 0) == 0 ? 1 : 0) > 0
+
 """
     solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut, max_steps, rtol, n_consec, cg_maxit,
               dc_cap, lm_mu0, logf, mu, slant)
@@ -2171,6 +2183,17 @@ module header): β_f from the current ln P at every evaluation, its derivative i
 of the start (geometric face mean), `beta_end` β at the returned state and `beta_update = :consistent`; reused weights
 must have been made with the same beta_update (b_f from them, β again from the current ln P); `info.beta_check` (else
 nothing) compares Φ at the returned state with β frozen there and at the start (`beta_check`).
+`checkpoint` = (every = N, stop = path, write = f): after every N-th accepted step (N = 0: never) and after an accepted
+step that finds the file `stop` ("" = none; rank 0 tests it, the answer is global) the collective call
+f(state) receives the state to resume from (module header): (step, phi, phi0, lm_mu, nsmall, npred, cg_tol, switch_step,
+kref, c, zrel, weights = info.weights so far, u, z = the heights, not gauged, reason = :checkpoint | :user_stop, seconds);
+its arrays are the solver's own (copy to keep them). With the stop file the solve then ends with reason :user_stop
+(no final stationarity solve). The write and the test come after the stop rules: a step that converges writes nothing.
+`resume` = such a state (u the start ln P as in it, z0 any heights of the same size): its weights in place of `weights`,
+its layer scales, zrel, c and kref (which must be this solve's), μ, the stop counts, the forcing tolerance (forcing =
+:ew) and the :switch state; Φ₀ is the original start's, steps continue from `step` (max_steps counts all of them) and
+the start round-off test, cut_dlnp (already in u) and lnp_bound (refused) do not apply. Φ at the resumed state must be
+the checkpoint's to 1e-10 (InvalidInput otherwise: another cube or setting); `info.work` counts the resumed part only.
 """
 function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = -4.0, max_steps = 60, rtol = 1e-4,
                    n_consec = 3, cg_maxit = 80,
@@ -2181,7 +2204,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    damping = :reg, cap_frac = 0.5, mlm_min = 0.01, weights = nothing, qualify = true, qual_tol = 1e-2,
                    qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
                    layer_scales = nothing, height_reference = :cut, balance_model = :legacy, suppress_beta_star = 0.5,
-                   aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen)
+                   aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen, checkpoint = nothing,
+                   resume = nothing)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in BALANCE_MODELS || H.invalid("solve_tau: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     beta_errors(balance_model, aniso_eps, beta_update)
@@ -2198,13 +2222,20 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     sw = sw && pr.prec == :block                     # tp_setup falls back to :fourier where blocks are not possible
     sw && (pr.prec = :fourier)
     kc, n1 = pr.kc, pr.n1
+    if resume !== nothing                            # a checkpoint of this solve: its frozen data, start heights and step state
+        weights === nothing || H.invalid("solve_tau: resume carries its own weights; do not pass weights too")
+        lnp_bound > 0 && H.invalid("solve_tau: resume is not implemented with lnp_bound > 0 (the box of the original start)")
+        size(resume.zrel) == size(pr.zrel) && size(resume.c) == size(c) ||
+            H.invalid("solve_tau: checkpoint heights of sizes $(size(resume.zrel)), $(size(resume.c)); this solve has $(size(pr.zrel)), $(size(c))")
+        pr.zrel .= resume.zrel; weights = resume.weights; layer_scales = (H = weights.H, dz = weights.dz)
+    end
     WORK0 = (cg = 0, solves = 0, aprod = 0, minv = 0, evals = 1, restores = 0, qual_cg = 0, qual_aprod = 0, qual_minv = 0,
              final_cg = 0, final_aprod = 0, final_minv = 0, feas_limited = 0, cg_abnormal = 0, switch_step = 0, step_s = 0.0, qual_s = 0.0, final_s = 0.0, total_s = 0.0)
     tstart = time()
     damping == :marquardt && (pr.prec == :fourier || sw) && error("solve_tau: damping = :marquardt needs precond = :block or :hybrid")
     mq = damping == :marquardt
     Z() = zeros(n1, ny, nx)
-    cut_dlnp != 0 && (@views u[kc:nt, :, :] .+= cut_dlnp)   # boundary sensitivity: the cut pressure (and the start below it) × e^cut_dlnp
+    cut_dlnp != 0 && resume === nothing && (@views u[kc:nt, :, :] .+= cut_dlnp)   # boundary sensitivity: the cut pressure (and the start below it) × e^cut_dlnp
     uref = lnp_bound > 0 ? u[kc+1:nt, :, :] : nothing       # diagnostic box: every solved ln P within ±lnp_bound of the start
     _, bad = evaluate!(pr, u, c)
     if bad > 0                                       # gcount inside evaluate!: every rank takes this branch
@@ -2217,6 +2248,10 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         pr.kref = max(argmin(abs.(lt .- (mass ? 1.5 : 0.0))), kc)   # a reference at or above the cut: the cut (legacy)
         c .= @view pr.z[pr.kref, :, :]
     end
+    if resume !== nothing
+        resume.kref == pr.kref || H.invalid("solve_tau: the checkpoint's height reference level is $(resume.kref), this solve's $(pr.kref)")
+        c .= resume.c
+    end
     Hb, dzf, Wtot = tp_weights!(pr, g, dx; scales = layer_scales)
     fu = faces(pr); fu && face_scales!(pr)            # s_f = Δz_f of the start, frozen with the weights
     mm = withM(pr); mm && face_fields!(pr, u)        # b_f, β_f of the start, frozen too (bup: β_f follows u, β₀ kept)
@@ -2226,6 +2261,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         fu && (pr.sf .= weights.sf)
         mm && (pr.bfx .= weights.bfx; pr.bfy .= weights.bfy; pr.bfz .= weights.bfz)
         mm && !pr.bup && (pr.beta .= weights.beta; model_maps!(pr))   # bup: β from u (weights.beta, β₀ of their solve, unused)
+        resume !== nothing && pr.bup && (pr.beta0 .= weights.beta)    # resume: β₀ of the original start (diagnostics)
         Wtot = (2 * sum(pr.wc) + sum(pr.wf)) * ny * NX
     elseif horiz_weight != 1                         # sensitivity of the solution to the residual metric: ereg stays as computed
         pr.wc .*= horiz_weight
@@ -2239,14 +2275,17 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     k0 = argmin(abs.(lt .- (mass ? 1.5 : 0.0)))              # a level near τ = 1 (mass axis: τ is not on it; log10 m ≈ 1.5)
     zlab = mass ? @sprintf("z(log m=%.2f)", lt[k0]) : "z(τ=1)"; axlab = mass ? "log10 m" : "log10 τ"
     zq() = gquantiles(par, pr.z[k0, :, :], [0.01, 0.5, 0.99]) ./ 1e3
-    Φ, _ = evaluate!(pr, u, c); Φ0 = Φ
+    Φ, _ = evaluate!(pr, u, c); Φ0 = resume === nothing ? Φ : resume.phi0
+    resume === nothing || abs(Φ - resume.phi) <= 1e-10 * abs(resume.phi) ||
+        H.invalid(@sprintf("solve_tau: Φ at the resumed state is %.15e, the checkpoint's %.15e: not this cube or objective", Φ, resume.phi))
     logf(@sprintf("start: cut at %s = %.2f (level %d, %d ln P levels + 1 height per column at level %d), Φ %.6e, RMS %.4e | %s | %s p1/p50/p99 %.1f / %.1f / %.1f km",
                   axlab, lt[kc], kc, n1 - 1, pr.kref, Φ, sqrt(Φ / Wtot), bands(pr, lt, Hb, dzf), zlab, zq()...))
     blog(s) = pr.bup && logf(@sprintf("%s: ln β/β₀ p1/p50/p99 %.3g / %.3g / %.3g | w p1/p50/p99 %.3g / %.3g / %.3g", s, beta_stats(pr)...))
     blog("start (beta_update = consistent)")
+    resume === nothing || logf(@sprintf("resume after step %d: Φ/Φ₀ %.6e (checkpoint %.6e), μ %.3g", resume.step, Φ / Φ0, resume.phi / Φ0, resume.lm_mu))
     reason = :max_steps
     Φfl = phi_floor(pr, u)
-    if sqrt(Φ0 / Wtot) <= rms_atol || Φ0 == 0 || Φ0 <= Φfl
+    if resume === nothing && (sqrt(Φ0 / Wtot) <= rms_atol || Φ0 == 0 || Φ0 <= Φfl)
         info = (reason = :converged, gn_decrement = 0.0, gn_decrement_source = :not_evaluated, grad_norm = 0.0, cg_its = 0, cg_rel = 0.0, lm_mu = lm_mu0,
                 rms0 = sqrt(Φ0 / Wtot), rms = sqrt(Φ0 / Wtot), phi0_zero = Φ0 == 0, weights = wts, stop_check = nothing,
                 work = merge(WORK0, (evals = 2, total_s = time() - tstart)), phi_floor = Φfl,
@@ -2266,8 +2305,13 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     ncg = 0; nsolve = 0; neval = 2; nrest = 0; nqual = 0; cstep = zeros(Int, 2); cqual = zeros(Int, 2)
     tsteps = 0.0; tqual = 0.0; nfeas = 0; nabn = 0; pfl = Ref(:none)              # nfeas: tries whose start α the EOS boundary limited
     η = eta_max; tol_k, maxit_k = forcing == :ew ? (η, cg_cap) : (cg_tol, cg_maxit)
+    if resume !== nothing                            # the step state of the checkpoint
+        μ = resume.lm_mu; steps = resume.step; nsmall = resume.nsmall; npred = resume.npred
+        forcing == :ew && (tol_k = resume.cg_tol)
+        sw && resume.switch_step > 0 && (nsw = resume.switch_step; pr.prec = :block)
+    end
     jx, jy, jz = Z(), Z(), Z()
-    for s in 1:max_steps
+    for s in steps+1:max_steps
         t0 = time()
         wgrad!(pr, rhs); rhs .*= -1
         accepted = false; its = 0; rel = 0.0; α = 1.0; Φt = Inf; sc = 1.0; pred = NaN; jj = NaN
@@ -2380,6 +2424,15 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
             nsmall >= n_consec && (logf(@sprintf("converged: ΔΦ/Φ < %.0e on %d consecutive steps (last max|δc| %.1f m)", rtol, nsmall, dzmax));
                                    reason = :converged; break)
         end
+        if checkpoint !== nothing                    # every step: the stop-file test; the state goes out every N steps only
+            halt = stop_requested(par, checkpoint.stop)
+            if halt || (checkpoint.every > 0 && s % checkpoint.every == 0)
+                checkpoint.write((step = s, phi = Φ, phi0 = Φ0, lm_mu = μ, nsmall = nsmall, npred = npred, cg_tol = tol_k,
+                                  switch_step = nsw, kref = pr.kref, c = c, zrel = pr.zrel, weights = wts, u = u, z = pr.z,
+                                  reason = halt ? :user_stop : :checkpoint, seconds = time() - tstart))
+            end
+            halt && (logf(@sprintf("step %2d: stop file %s found: stopping", s, checkpoint.stop)); reason = :user_stop; break)
+        end
     end
     pr.ereg = ereg0; pr.mlm = 0.0
     logf("end: " * bands(pr, lt, Hb, dzf))
@@ -2396,7 +2449,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     if qinfo !== nothing && qinfo.step == steps && qinfo.outcome != :invalid   # a qualification at the returned state
         gnd = qinfo.pred; gn = qinfo.grad_norm; its = qinfo.its; rel = qinfo.true_rel; gsrc = Symbol("stop_check_", qinfo.outcome)
         logf(@sprintf("stationarity: from the stop check at step %d, decrement in [%.3e, %.3e]", steps, qinfo.lower, qinfo.upper))
-    elseif stationarity
+    elseif stationarity && reason != :user_stop
         wgrad!(pr, rhs); rhs .*= -1
         gn = gnorm(par, rhs)
         p0 = pr.prec; blocks_ok(pr) && (pr.prec = :block)  # the same preconditioner as the stop qualification

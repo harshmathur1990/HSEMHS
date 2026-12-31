@@ -648,9 +648,14 @@ HSEMHS-Scripts/design/tau/SOLVER_TIME_DESIGN.md D4b), or from the column HSE whe
 the cut (slot 1: z at the cut or at the τ = 1 level, `height_reference`; the heights below follow from ln P). The column
 HSE still runs (stats, the next warm start); weights are formed at the given start as at any other. Forward only: not
 with `record = true` (the adjoint and tangent differentiate the column-HSE start). `status.stats["start"]` records which was used.
+`checkpoint`, `resume` (mhs-poisson-ltau, -logm; forward only): passed to `PoissonTau.solve_tau` (checkpoint = (every, stop,
+write), the writer called collectively with the solver state every `every` steps and at a stop file; resume = such a state,
+with `start = :given` and start_state.lnP = its u: the solve continues the checkpointed one, same Φ and step count; not with
+polish > 0). A solve ended by the stop file has reason :user_stop (status max_iter; the driver exits 0).
 """
 function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx = nothing, By = nothing, Bz = nothing;
-                         start::Symbol = :column_hse, start_state = nothing, lnne = nothing, record::Bool = false)
+                         start::Symbol = :column_hse, start_state = nothing, lnne = nothing, record::Bool = false,
+                         checkpoint = nothing, resume = nothing)
     t0 = time()
     end_record!(ws)                                                   # any solve ends the previous record
     par = ws.par; b = par.block; shp = (length(ws.axis), b.ny, b.nx)
@@ -660,6 +665,10 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
         start in (:column_hse, :previous, :given) || invalid("start must be :column_hse, :previous or :given, got :$start")
         start == :column_hse || gn_mode(ws.mode) || invalid("start = :$start applies to mhs-poisson-ltau and -logm only")
         (start == :given) == (start_state !== nothing) || invalid("start = :given goes with start_state = (lnP, z), and only with it")
+        checkpoint === nothing && resume === nothing || gn_mode(ws.mode) || invalid("checkpoint and resume apply to mhs-poisson-ltau and -logm only")
+        resume === nothing || start == :given || invalid("resume needs start = :given with start_state.lnP = the checkpoint's ln P")
+        resume === nothing || ws.poisson.polish == 0 || invalid("resume is not implemented with polish > 0")
+        (checkpoint === nothing && resume === nothing) || !record || invalid("checkpoint and resume are forward only: no record = true")
         if start == :given
             record && invalid("start = :given is forward only: no record = true (the adjoint and tangent differentiate the column-HSE start)")
             for nm in (:lnP, :z)
@@ -713,7 +722,7 @@ function solve_embedded!(ws::EmbeddedWorkspace, lnT::AbstractArray{<:Real,3}, Bx
         kc = cut_levels(ws.poisson, ws.axis, ws.view.mu)[1]
         col = (res.lnP[kc:end, :, :], res.z[kc, :, :])                 # this column HSE, for the next warm start
         st.valid && poisson_ltau!(ws, lT, bx, by, bz, st; warm = start == :previous ? ws.warm : nothing, rec = rec,
-                                  given = start_state)
+                                  given = start_state, checkpoint = checkpoint, resume = resume)
     end
     st.valid && check_fields!(ws, st)
     if gn_mode(ws.mode) && st.valid                                   # an invalid solve keeps the earlier warm start
@@ -979,7 +988,8 @@ end
 """Gauss–Newton solve on the τ or mass grid from the column-HSE start in ws.res (or a warm start on top of it: `warm` =
 (ln P on levels k_c…, cut heights) of a previous solution and of its column HSE, PoissonTau.warm_start!; or the
 `given` start (lnP, z), in place of the column HSE); gauged afterwards (mean z(τ = 1) = 0)."""
-function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing, given = nothing)
+function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing, rec = nothing, given = nothing,
+                       checkpoint = nothing, resume = nothing)
     par = ws.par; res = ws.res; o = ws.poisson; lt = ws.axis
     u0 = copy(res.lnP); z0 = res.z
     if given !== nothing                                               # ln P on every level, the heights at and above the cut
@@ -990,7 +1000,7 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
     end
     rec === nothing || (rec.u_start .= u0; rec.z_start .= z0; rec.z_column .= res.z)   # the state solve_tau starts from
     us = copy(u0); zs = copy(z0)                                       # solve_tau updates its start ln P in place
-    st.stats["start"] = given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
+    st.stats["start"] = resume !== nothing ? "resume" : given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
     u, z, Φ0, Φ, steps, kc, info = PoissonTau.solve_tau(par, ws.eos, ws.g, lt, lT, bx, by, bz, u0, z0,
                                                         ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), max_steps = o.max_steps,
                                                         rtol = o.rtol, n_consec = o.n_consec, cg_maxit = o.cg_maxit,
@@ -1006,7 +1016,7 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         height_reference = o.height_reference, balance_model = o.balance_model,
                                                         suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
                                                         aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps,
-                                                        beta_update = o.beta_update)
+                                                        beta_update = o.beta_update, checkpoint = checkpoint, resume = resume)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

@@ -135,6 +135,8 @@ const CONFIG_SCHEMA = [
         "beta_update" => "frozen",     # ltau/logm: face β of anisotropic: frozen at the start | consistent (with ln P; hybrid only)
         "height_reference" => "cut",   # ltau/logm: cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
         "start_file" => "",            # ltau/logm: start from an earlier output of the same cube (ln P on every level incl. the cut, heights)
+        "checkpoint_every" => 0,       # ltau/logm: write <output stem>.ckpt.h5 after every N-th accepted step (0: off)
+        "resume" => false,             # ltau/logm: start_file is a checkpoint: continue its solve (same Φ, step count, μ)
     ],
     "tau_grid" => [                  # column-hse-ltau, mhs-poisson-ltau and the logm modes
         "align" => "ptot",             # ptot: P + B²/2μ₀ equal at one height; none: z = 0 at log10 τ (logm: log10 m) = 0 per column
@@ -275,7 +277,8 @@ load_config(path::AbstractString) = parse_config(read(path, String); path = path
 
 """Keys added after configs were hashed: part of the hash only when set to a non-default value."""
 const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min", "eta_max", "precond", "klow", "damping", "logm_cut", "qual_maxit", "horiz_weight", "lnp_bound", "cut_dlnp",
-                                                "balance_model", "suppress_beta_star", "aniso_beta_star", "aniso_p", "aniso_eps", "beta_update", "height_reference", "start_file"]),
+                                                "balance_model", "suppress_beta_star", "aniso_beta_star", "aniso_p", "aniso_eps", "beta_update", "height_reference", "start_file",
+                                                "checkpoint_every", "resume"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
 
 """SHA-256 of the canonical parsed config, excluding keys irrelevant to restart identity."""

@@ -101,6 +101,99 @@ function read_start_file(s, path)
     end
 end
 
+# ---- checkpoint, stop file and resume of mhs-poisson-ltau, -logm (PoissonTau.solve_tau `checkpoint`, `resume`) ----
+"""The checkpoint of output `out`: `<output stem>.ckpt.h5` (stem: `out` without its extension)."""
+checkpoint_path(out) = splitext(out)[1] * ".ckpt.h5"
+"""The stop file of output `out`: `<output>.stop`."""
+stop_path(out) = out * ".stop"
+"""[poisson] settings that define Φ: a resume refuses a checkpoint made with other values (the rest only changes the
+solver path and is logged when it differs)."""
+const CKPT_OBJECTIVE = (:logtau_cut, :cut_frame, :balance_model, :suppress_beta_star, :aniso_beta_star, :aniso_p, :aniso_eps,
+                        :beta_update, :height_reference, :horiz_weight, :cut_dlnp, :lnp_bound, :polish)
+ckpt_attr(v) = v isa Symbol ? String(v) : v
+const CKPT_DATA = ("lnP", "c", "zrel", "wc", "wf", "ereg", "H", "dz")
+
+"""
+Checkpoint of the solver state `d` (`PoissonTau.solve_tau` `checkpoint`): the output of the mode at that state (gauged
+as the final output, so a valid start_file), plus /checkpoint: `lnP` (ln P of every level, not rounded through Pgas),
+`c` (slot-1 heights, not gauged), `zrel` (heights above the cut relative to it), the weights `wc`, `wf`, `ereg`, the layer
+scales `H`, `dz` and for the face models `sf`, `bfx`, `bfy`, `bfz`, `beta` (β₀ with beta_update = consistent); attributes
+ckpt_* (step state, cut level, height reference level, grid, every [poisson] setting as ckpt_opt_*), config_hash,
+wall_time. Written to `path`.tmp, then renamed (rank 0) over `path`: the file at `path` is always a whole checkpoint.
+"""
+function write_checkpoint(s, cfg, path, d)
+    t = time(); par = s.par; lt = s.lt; w = d.weights; o = s.ws.poisson
+    z = copy(d.z)
+    logtau = s.mass ? PoissonTau.logtau_mass(log.(s.T), d.u, lt, s.tab) : nothing
+    PoissonTau.gauge!(par, z, lt, logtau)
+    zt1m = s.mass ? [PoissonTau.interp_lt(@view(z[:, j, i]), @view(logtau[:, j, i]), 0.0) for j in 1:size(z, 2), i in 1:size(z, 3)] : nothing
+    slabs = Pair{String,Any}["checkpoint/lnP" => xyz_of(d.u), "checkpoint/c" => permutedims(d.c, (2, 1)), "checkpoint/zrel" => xyz_of(d.zrel)]
+    for k in (:sf, :bfx, :bfy, :bfz, :beta)
+        hasproperty(w, k) && push!(slabs, "checkpoint/$k" => xyz_of(getproperty(w, k)))
+    end
+    small = Pair{String,Any}["checkpoint/$k" => getproperty(w, k) for k in (:wc, :wf, :ereg, :H, :dz)]
+    a = Dict{String,Any}("mode" => cfg.run.mode, (s.mass ? "logm_cut" : "logtau_cut") => lt[w.kc],
+                         (s.mass ? "logm_cut_frame" : "logtau_cut_frame") => String(o.cut_frame), "phi_start" => d.phi0,
+                         "phi_end" => d.phi, "steps" => d.step, "align" => cfg.tau_grid.align, "stop_reason" => String(d.reason),
+                         "status" => "checkpoint", "solve_seconds" => d.seconds, "ranks" => par.nranks, "threads" => Threads.nthreads(),
+                         "ckpt_step" => d.step, "ckpt_phi" => d.phi, "ckpt_phi0" => d.phi0, "ckpt_lm_mu" => d.lm_mu,
+                         "ckpt_nsmall" => d.nsmall, "ckpt_npred" => d.npred, "ckpt_cg_tol" => d.cg_tol, "ckpt_switch_step" => d.switch_step,
+                         "ckpt_kc" => w.kc, "ckpt_n1" => w.n1, "ckpt_NX" => w.NX, "ckpt_ny" => w.ny, "ckpt_kref" => d.kref,
+                         "ckpt_beta_update" => String(get(w, :beta_update, :frozen)), "ckpt_reason" => String(d.reason),
+                         "config_hash" => config_hash(cfg), "wall_time" => string(Dates.now()))
+    for k in fieldnames(typeof(o)); a["ckpt_opt_$k"] = ckpt_attr(getfield(o, k)); end
+    tmp = path * ".tmp"
+    write_tau_grid(s, tmp, lt, z, d.u, a; logtau = logtau, zt1m = zt1m, extra = slabs, extra_small = small, quiet = true)
+    rank0(par) && mv(tmp, path; force = true)
+    par.nranks > 1 && MPI.Barrier(par.comm)
+    s.logm(@sprintf("checkpoint after step %d (%s): %s in %.1f s", d.step, d.reason, path, time() - t))
+    return nothing
+end
+
+"""
+`[poisson] resume = true`: the start state and the solver state of the checkpoint `path` (`write_checkpoint`) for
+`solve_embedded!(...; start = :given, start_state, resume)`: ln P exactly as checkpointed, its weights, layer scales,
+face data, heights c and zrel, μ and step state. Refused (InvalidInput) unless it is a checkpoint of this mode with the
+same axis, x, y, view (`read_start_file`), T, B, EOS table, g and objective settings (`CKPT_OBJECTIVE`) and carries the
+objective data of its balance model; other [poisson] settings that differ are logged (they change the solver path, not Φ).
+"""
+function read_checkpoint(s, cfg, path)
+    given, dT = read_start_file(s, path)
+    grp = s.mass ? "mass_grid" : "tau_grid"; ir = owned_x(s.par); o = s.ws.poisson
+    h5open(path, "r") do f
+        why = "poisson resume: $path"
+        haskey(f, "checkpoint") || invalid("$why has no /checkpoint group (not a checkpoint; as start_file without resume it starts a new solve)")
+        a = attrs_dict(f)
+        get(a, "mode", "") == cfg.run.mode || invalid("$why is a checkpoint of mode $(get(a, "mode", "?")), this run is $(cfg.run.mode)")
+        for k in fieldnames(typeof(o))
+            v = ckpt_attr(getfield(o, k)); key = "ckpt_opt_$k"
+            haskey(a, key) || invalid("$why has no attribute $key (not a checkpoint of this version)")
+            isequal(a[key], v) && continue
+            k in CKPT_OBJECTIVE && invalid("$why was made with poisson.$k = $(a[key]); this run has $v (another objective)")
+            k == :max_steps || s.logm("resume: poisson.$k = $v here, $(a[key]) in the checkpoint (solver path only: not the original steps)")
+        end
+        abspath(eos_table_path(cfg)) == get(a, "eos_table", "") || invalid("$why was made with the EOS table $(get(a, "eos_table", "?"))")
+        isequal(Float64(a["g"]), s.g) || invalid("$why was made with g = $(a["g"]); this run has $(s.g)")
+        rz(nm) = permutedims(Float64.(f[nm][ir, :, :]), (3, 2, 1))
+        nB = sum(count(rz("$grp/$c") .!= B) for (c, B) in (("Bx", s.Bx), ("By", s.By), ("Bz", s.Bz)))
+        dT == 0 && gcount(s.par, nB) == 0 || invalid("$why: its T or B differ from the input's (max |Δ ln T| $dT)")
+        fu = o.balance_model != :legacy; mm = o.balance_model in (:suppressed, :anisotropic)
+        need = vcat(collect(CKPT_DATA), fu ? ["sf"] : String[], mm ? ["bfx", "bfy", "bfz", "beta"] : String[])
+        for nm in need
+            haskey(f, "checkpoint/$nm") || invalid("$why has no objective data /checkpoint/$nm (needed by balance_model = $(o.balance_model))")
+        end
+        w = (wc = read(f["checkpoint/wc"]), wf = read(f["checkpoint/wf"]), ereg = read(f["checkpoint/ereg"]), kc = a["ckpt_kc"],
+             n1 = a["ckpt_n1"], NX = a["ckpt_NX"], ny = a["ckpt_ny"], H = read(f["checkpoint/H"]), dz = read(f["checkpoint/dz"]))
+        fu && (w = merge(w, (sf = rz("checkpoint/sf"),)))
+        mm && (w = merge(w, (bfx = rz("checkpoint/bfx"), bfy = rz("checkpoint/bfy"), bfz = rz("checkpoint/bfz"), beta = rz("checkpoint/beta"))))
+        a["ckpt_beta_update"] == "consistent" && (w = merge(w, (beta_update = :consistent,)))
+        rs = (step = a["ckpt_step"], phi = a["ckpt_phi"], phi0 = a["ckpt_phi0"], lm_mu = a["ckpt_lm_mu"], nsmall = a["ckpt_nsmall"],
+              npred = a["ckpt_npred"], cg_tol = a["ckpt_cg_tol"], switch_step = a["ckpt_switch_step"], kref = a["ckpt_kref"],
+              c = permutedims(Float64.(f["checkpoint/c"][ir, :]), (2, 1)), zrel = rz("checkpoint/zrel"), weights = w)
+        return (lnP = rz("checkpoint/lnP"), z = given.z), rs
+    end
+end
+
 """log10 τ500 (`mass`: log10 m [kg m⁻²]), x and y [m] of a τ-grid or column-mass input (`PoissonTau.read_tau_input`)."""
 function tau_coords(f, path, xname, yname; mass = false)
     mass ? haskey(f, "log10m") || invalid("$path has no dataset \"log10m\", which the column-mass (logm) modes read") :
@@ -121,7 +214,8 @@ end
 Output of the τ and column-mass modes: /tau_grid (axis logtau500), or /mass_grid (axis log10m [kg m⁻²], with logtau500 a
 field: `logtau`), and /coords. `zt1m` (ny, nx): z(τ = 1) of a mass axis, on which τ = 1 is not a level.
 """
-function write_tau_grid(s, out, lt, z, lnP, attrs; logtau = nothing, zt1m = nothing)
+function write_tau_grid(s, out, lt, z, lnP, attrs; logtau = nothing, zt1m = nothing, extra = Pair{String,Any}[],
+                        extra_small = Pair{String,Any}[], quiet = false)
     grp = s.mass ? "mass_grid" : "tau_grid"
     rho = similar(lnP)
     Threads.@threads for idx in eachindex(lnP)
@@ -138,6 +232,7 @@ function write_tau_grid(s, out, lt, z, lnP, attrs; logtau = nothing, zt1m = noth
         push!(slabs, "$grp/B_los" => xyz_of(lo), "$grp/B_perp" => xyz_of(pe), "$grp/B_azimuth_deg" => xyz_of(rad2deg.(ch)))
     end
     small = ["$grp/$(s.mass ? "log10m" : "logtau500")" => lt, "coords/x_m" => s.x, "coords/y_m" => s.y]
+    append!(slabs, extra); small = vcat(small, extra_small)
     a = Dict{String,Any}("input" => abspath(s.path), "eos_table" => abspath(s.table_file), "eos_model" => eos_model(s.tab),
                          "g" => s.g, "field_input" => String(s.field_frame), "mpi_ranks" => s.par.nranks, "threads" => Threads.nthreads(), "hdf5_io" => String(s.io),
                          "units" => s.mass ? "SI: log10m of m in kg m-2, z m, Pgas Pa, rho kg m-3, T K, B T; arrays Julia (x, y, m), h5py (m, y, x)" :
@@ -145,6 +240,7 @@ function write_tau_grid(s, out, lt, z, lnP, attrs; logtau = nothing, zt1m = noth
     merge!(a, attrs)
     merge!(a, view_attrs(s.view))
     coop_write(s.par, out, slabs, small, a; io = s.io)
+    quiet && return nothing
     zq = gquantiles(s.par, s.mass ? zt1m : z[argmin(abs.(lt)), :, :], [0.01, 0.5, 0.99]) ./ 1e3
     s.logm(@sprintf("z(τ=1) p1/p50/p99 %.1f / %.1f / %.1f km; wrote %s", zq..., out))
 end
@@ -215,18 +311,34 @@ function run_mhs_poisson_ltau(cfg::Config)
         out = check_output(s.par, cfg)
         G = cfg.tau_grid; P = cfg.poisson
         BLAS.set_num_threads(min(32, Threads.nthreads()))   # standalone driver only (the embedded API leaves BLAS alone)
-        given = nothing
-        if !isempty(P.start_file)
+        given = nothing; rs = nothing
+        P.checkpoint_every >= 0 || invalid("poisson.checkpoint_every must be ≥ 0 (0: no checkpoints)")
+        P.resume && isempty(P.start_file) && invalid("poisson.resume = true needs start_file = the checkpoint to continue (<output stem>.ckpt.h5)")
+        ck = checkpoint_path(out); stopf = stop_path(out)
+        P.checkpoint_every > 0 && !cfg.run.overwrite && isfile(ck) && abspath(ck) != abspath(P.start_file) &&
+            invalid("checkpoint $ck exists (resume from it: start_file = it, resume = true; or set run.overwrite = true)")
+        if P.resume
+            given, rs = read_checkpoint(s, cfg, P.start_file)
+            s.logm(@sprintf("resume from the checkpoint %s after step %d (Φ/Φ₀ %.6e)", P.start_file, rs.step, rs.phi / rs.phi0))
+        elseif !isempty(P.start_file)
             given, dT = read_start_file(s, P.start_file)
             s.logm(@sprintf("start from %s: cut pressure taken from the file (ln P on every level, heights at and above the cut); max |ln T_file − ln T_input| %.3e",
                             P.start_file, dT))
         end
+        gcount(s.par, rank0(s.par) && isfile(stopf) ? 1 : 0) > 0 && s.logm("stop file $stopf exists: the solve stops after its first step")
+        ckw = (every = P.checkpoint_every, stop = stopf, write = d -> write_checkpoint(s, cfg, ck, d))
         res = try
-            solve_embedded!(s.ws, log.(s.T), s.Bx, s.By, s.Bz; start = given === nothing ? :column_hse : :given, start_state = given)
+            solve_embedded!(s.ws, log.(s.T), s.Bx, s.By, s.Bz; start = given === nothing ? :column_hse : :given, start_state = given,
+                            checkpoint = ckw, resume = rs)
         finally
             BLAS.set_num_threads(1)
         end
         st = res.status; status = st.status
+        if st.reason == :user_stop                      # a requested stop: output and checkpoint written, exit 0
+            rank0(s.par) && rm(stopf; force = true)
+            s.logm("stopped by $stopf (removed); continue with start_file = \"$ck\", resume = true")
+            st.valid && (status = converged)
+        end
         invalid_result(s.logm, st, s.par, out, cfg) && return status
         s.logm(@sprintf("solve done in %d steps, Φ/Φ₀ %.3e; gauge shift %.1f km", st.steps, st.phi / st.phi0,
                         st.stats["gauge_shift_m"] / 1e3))
@@ -242,7 +354,8 @@ function run_mhs_poisson_ltau(cfg::Config)
                        "qual_lower" => haskey(st.stats, "stop_check") ? st.stats["stop_check"]["lower"] : NaN,
                        "qual_upper" => haskey(st.stats, "stop_check") ? st.stats["stop_check"]["upper"] : NaN,
                        ("work_" * k => Float64(v) for (k, v) in st.stats["work"])...,
-                       "solve_seconds" => st.seconds, "ranks" => s.par.nranks, "threads" => Threads.nthreads());
+                       "solve_seconds" => st.seconds, "ranks" => s.par.nranks, "threads" => Threads.nthreads(),
+                       "resumed_after_step" => rs === nothing ? 0 : rs.step);
                        logtau = res.logtau500, zt1m = res.z_tau1)
         clear_failure_record(s.par, out)
     finally
@@ -256,6 +369,7 @@ function run_mhs_poisson_z(cfg::Config)
     status = invalid_input                              # until the solve has returned
     t0 = time()
     I = cfg.input; P = cfg.poisson
+    P.checkpoint_every == 0 && !P.resume || invalid("poisson.checkpoint_every and resume apply to mhs-poisson-ltau and -logm only")
     spec = open_input(I.file; crop_z_m = I.crop_z_m, tname = I.temperature, xname = I.x, yname = I.y, zname = I.z)
     NX, NY, NZ = length(spec.x), length(spec.y), length(spec.z)
     ensure_mpi()
