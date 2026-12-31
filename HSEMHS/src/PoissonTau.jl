@@ -72,6 +72,9 @@
 # mean of δu (`model_bdiag`), not the cross terms with (δr̃, δM̃). Each step logs p1/p50/p99 of ln β/β₀ and w; the end, Φ
 # with β frozen at the returned state and at the start (`beta_check`: the solver lowering w rather than the residual).
 #
+# Height reference (`height_reference`): slot 1 of each column is the height at the cut (:cut) or at the level nearest
+# τ = 1 (:tau1); :auto, the default, is :tau1 without a cut (k_c ≤ 2), :cut otherwise (`resolve_reference`).
+#
 # Checkpoint and resume (`checkpoint`, `resume` of `solve_tau`): after every N-th accepted step (and when the stop file
 # exists, tested on rank 0 at the end of every accepted step) the solver hands its state to a writer: u (ln P of every
 # level), the slot-1 heights c, the heights above the cut relative to the cut (zrel), the frozen objective data (`wts`:
@@ -2105,6 +2108,13 @@ function check_weights(w, n1, kc, NX, ny, sf = nothing; field = false, bup = fal
     return nothing
 end
 
+"""
+`height_reference = :auto` (the default of the drivers and the embedded API): :tau1 for a run without a cut, the cut at
+the top level allowed (k_c ≤ 2: only the top level fixed), where the cut height is the top of the atmosphere, far from
+the observed layers, and a restart moves z(τ = 1) with it; :cut otherwise (bit-identical to before). :cut and :tau1 as given.
+"""
+resolve_reference(hr::Symbol, kc::Integer) = hr == :auto ? (kc <= 2 ? :tau1 : :cut) : hr
+
 """Whether the stop file `path` exists ("" = none): rank 0 tests it (access(2), no allocation), every rank gets the answer."""
 stop_requested(par, path::AbstractString) =
     !isempty(path) && gcount(par, rank0(par) && ccall(:access, Cint, (Cstring, Cint), path, 0) == 0 ? 1 : 0) > 0
@@ -2165,6 +2175,10 @@ it limited are counted in `info.work.feas_limited`); failed trials log their out
 Diagnostics (not for production): `lnp_bound` > 0 projects every trial onto |ln P − ln P_start| ≤ lnp_bound on the solved
 levels (the line search still needs a decrease of Φ); `cut_dlnp` adds a constant to ln P of the start on the cut level
 and below, i.e. multiplies the fixed cut pressure by e^cut_dlnp.
+`height_reference = :auto` resolves to :tau1 without a cut (k_c ≤ 2), else :cut (`resolve_reference`; logged).
+`given_anchor` (a given start, e.g. a start file): with :tau1 slot 1 starts at z0 of the reference level itself, so
+z(τ = 1) of the start is the given one, instead of z integrated from z0 at the cut with u (which, for a file solved with
+a lower cut, moves z(τ = 1) by the difference of the file's heights above its cut from that integral).
 `height_reference = :tau1`: the height unknown of each column (slot 1, which ereg[1], dc_cap and the preconditioners act on)
 is z at the level nearest log10 τ = 0 (mass axis: log10 m = 1.5, as the logged z quantiles) instead of at the cut, the
 heights built down and up from it (`href`); levels above the cut still move with the cut level. A relabelling of the
@@ -2205,7 +2219,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
                    qual_maxit = 400, feas = true, mass = false, horiz_weight = 1.0, lnp_bound = 0.0, cut_dlnp = 0.0,
                    layer_scales = nothing, height_reference = :cut, balance_model = :legacy, suppress_beta_star = 0.5,
                    aniso_p = 0.62, aniso_beta_star = 0.135, aniso_eps = 0.0, beta_update = :frozen, checkpoint = nothing,
-                   resume = nothing)
+                   resume = nothing, given_anchor = false)
     nt, ny, nx = size(lT); NX = par.NX
     balance_model in BALANCE_MODELS || H.invalid("solve_tau: balance_model must be one of $BALANCE_MODELS, got :$balance_model")
     beta_errors(balance_model, aniso_eps, beta_update)
@@ -2213,7 +2227,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
         slant == (0.0, 0.0) || H.invalid("solve_tau: balance_model = :$balance_model is not implemented for the inclined geometry")
         horiz_weight == 1 || H.invalid("solve_tau: balance_model = :$balance_model is not implemented with horiz_weight ≠ 1")
     end
-    height_reference in (:cut, :tau1) || error("solve_tau: height_reference must be :cut or :tau1, got :$height_reference")
+    height_reference in (:auto, :cut, :tau1) || error("solve_tau: height_reference must be :auto, :cut or :tau1, got :$height_reference")
     sw = precond == :switch; nsw = 0                 # nsw: the step after which :switch changed to column blocks
     pr, c = tp_setup(par, tab, g, lt, lT, Bx, By, Bz, z0, dx, dy; logtau_cut = logtau_cut, S = S, mu = mu, slant = slant,
                      balance = balance, precond = sw ? :block : precond, klow = klow, mass = mass, balance_model = balance_model,
@@ -2222,6 +2236,8 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     sw = sw && pr.prec == :block                     # tp_setup falls back to :fourier where blocks are not possible
     sw && (pr.prec = :fourier)
     kc, n1 = pr.kc, pr.n1
+    hr0 = height_reference; height_reference = resolve_reference(height_reference, kc)
+    logf("height reference: $height_reference" * (hr0 == :auto ? " (auto: $(height_reference == :tau1 ? "no cut" : "a cut"), cut level $kc)" : ""))
     if resume !== nothing                            # a checkpoint of this solve: its frozen data, start heights and step state
         weights === nothing || H.invalid("solve_tau: resume carries its own weights; do not pass weights too")
         lnp_bound > 0 && H.invalid("solve_tau: resume is not implemented with lnp_bound > 0 (the box of the original start)")
@@ -2246,7 +2262,7 @@ function solve_tau(par, tab, g, lt, lT, Bx, By, Bz, u, z0, dx, dy; logtau_cut = 
     end
     if height_reference == :tau1                     # unknown slot 1 = the height of the level nearest τ = 1 (same heights)
         pr.kref = max(argmin(abs.(lt .- (mass ? 1.5 : 0.0))), kc)   # a reference at or above the cut: the cut (legacy)
-        c .= @view pr.z[pr.kref, :, :]
+        c .= @view (given_anchor ? z0 : pr.z)[pr.kref, :, :]   # given_anchor: the start's own height there (a given start)
     end
     if resume !== nothing
         resume.kref == pr.kref || H.invalid("solve_tau: the checkpoint's height reference level is $(resume.kref), this solve's $(pr.kref)")

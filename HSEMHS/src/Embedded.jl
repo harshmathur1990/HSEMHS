@@ -105,7 +105,7 @@ Base.@kwdef struct PoissonTauOptions
     aniso_p::Float64 = 0.62
     aniso_eps::Float64 = 0.0
     beta_update::Symbol = :frozen     # face β of the weighted models: :frozen at the start | :consistent (hybrid only)
-    height_reference::Symbol = :cut   # :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
+    height_reference::Symbol = :auto  # :auto (:tau1 without a cut, else :cut; PoissonTau.resolve_reference) | :cut (unknown height of a column at the cut level) | :tau1 (at log10 τ_LOS = 0; mass axis log10 m = 1.5)
 end
 
 """
@@ -276,7 +276,7 @@ function option_errors(o::PoissonTauOptions, lt::AbstractVector, mu = 1.0; cutna
     push_if!(e, o.beta_update in (:frozen, :consistent), "poisson beta_update must be :frozen or :consistent, got :$(o.beta_update)")
     push_if!(e, o.beta_update != :consistent || (o.balance_model == :anisotropic && o.aniso_eps > 0),
              "beta_update = consistent is implemented for the hybrid model only (balance_model = anisotropic, aniso_eps > 0)")
-    push_if!(e, o.height_reference in (:cut, :tau1), "poisson height_reference must be :cut or :tau1, got :$(o.height_reference)")
+    push_if!(e, o.height_reference in (:auto, :cut, :tau1), "poisson height_reference must be :auto, :cut or :tau1, got :$(o.height_reference)")
     push_if!(e, o.height_reference != :tau1 || o.polish == 0, "poisson height_reference = :tau1 is not implemented with polish > 0")
     push_if!(e, lt[1] <= c <= lt[end], "$at is outside the axis [$(lt[1]), $(lt[end])]")
     kc, n = cut_levels(o, lt, mu)
@@ -1000,6 +1000,10 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
     end
     rec === nothing || (rec.u_start .= u0; rec.z_start .= z0; rec.z_column .= res.z)   # the state solve_tau starts from
     us = copy(u0); zs = copy(z0)                                       # solve_tau updates its start ln P in place
+    kc0 = cut_levels(o, lt, ws.view.mu)[1]
+    # :auto resolves to :cut for a recorded solve and with polish (the adjoint, tangent and polish take the cut unknown)
+    hr = o.height_reference == :auto && (rec !== nothing || o.polish > 0) ? :cut : PoissonTau.resolve_reference(o.height_reference, kc0)
+    st.stats["height_reference"] = String(hr)
     st.stats["start"] = resume !== nothing ? "resume" : given !== nothing ? "given" : warm === nothing ? "column_hse" : "previous"
     u, z, Φ0, Φ, steps, kc, info = PoissonTau.solve_tau(par, ws.eos, ws.g, lt, lT, bx, by, bz, u0, z0,
                                                         ws.dx, ws.dy; logtau_cut = los_cut(o, ws.view.mu), max_steps = o.max_steps,
@@ -1013,10 +1017,11 @@ function poisson_ltau!(ws::EmbeddedWorkspace, lT, bx, by, bz, st; warm = nothing
                                                         qual_maxit = o.qual_maxit, horiz_weight = o.horiz_weight,
                                                         lnp_bound = o.lnp_bound, cut_dlnp = o.cut_dlnp,
                                                         mass = mass_mode(ws.mode), layer_scales = ws.layer_scales,
-                                                        height_reference = o.height_reference, balance_model = o.balance_model,
+                                                        height_reference = hr, balance_model = o.balance_model,
                                                         suppress_beta_star = o.suppress_beta_star, aniso_p = o.aniso_p,
                                                         aniso_beta_star = o.aniso_beta_star, aniso_eps = o.aniso_eps,
-                                                        beta_update = o.beta_update, checkpoint = checkpoint, resume = resume)
+                                                        beta_update = o.beta_update, checkpoint = checkpoint, resume = resume,
+                                                        given_anchor = given !== nothing)
     if info.weights !== nothing
         st.stats["layer_scales"] = (H = info.weights.H, dz = info.weights.dz)
         st.stats["layer_scales_fixed"] = ws.layer_scales !== nothing

@@ -42,7 +42,7 @@
         @test isempty(H.option_errors(H.PoissonMassOptions(logm_cut = -1.5, height_reference = :tau1), lm0))
         base = "[run]\nmode=\"mhs-poisson-ltau\"\noutput=\"a\"\n[input]\nfile=\"f\"\n[poisson]\nlogtau_cut=-4.0\n"
         c0 = H.parse_config(base)
-        @test c0.poisson.balance_model == "legacy" && c0.poisson.height_reference == "cut" && c0.poisson.start_file == ""
+        @test c0.poisson.balance_model == "legacy" && c0.poisson.height_reference == "auto" && c0.poisson.start_file == ""
         cd = H.parse_config(base * "balance_model=\"legacy\"\nsuppress_beta_star=0.5\naniso_beta_star=0.135\naniso_p=0.62\naniso_eps=0.0\n" *
                             "height_reference=\"cut\"\nstart_file=\"\"\n")
         @test H.config_hash(cd) == H.config_hash(c0)          # defaults leave earlier hashes unchanged

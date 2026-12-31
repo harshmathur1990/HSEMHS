@@ -106,7 +106,7 @@ function tangent_embedded!(ws::EmbeddedWorkspace,Xd;Bx=nothing,By=nothing,Bz=not
             po=ws.poisson isa PoissonMassOptions ? ws.poisson.opts : ws.poisson   # not `o`: the function assigns that, a capture would box it
             (po.horiz_weight==1 && po.lnp_bound==0 && po.cut_dlnp==0) || invalid("the recorded solve used horiz_weight, "*
                 "lnp_bound or cut_dlnp, which change the objective the tangent differentiates; it has no tangent")
-            (po.balance_model==:legacy && po.height_reference==:cut) || invalid("the recorded solve used balance_model = "*
+            (po.balance_model==:legacy && po.height_reference in (:cut,:auto)) || invalid("the recorded solve used balance_model = "*
                 "$(po.balance_model), height_reference = $(po.height_reference); the tangent supports :legacy, :cut only")
         end
         size(Xd)==size(ws.tape.lnT) && all(isfinite,Xd) || invalid("invalid ln-temperature direction")

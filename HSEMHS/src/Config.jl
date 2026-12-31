@@ -133,7 +133,7 @@ const CONFIG_SCHEMA = [
         "aniso_p" => 0.62,
         "aniso_eps" => 0.0,
         "beta_update" => "frozen",     # ltau/logm: face β of anisotropic: frozen at the start | consistent (with ln P; hybrid only)
-        "height_reference" => "cut",   # ltau/logm: cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
+        "height_reference" => "auto",  # ltau/logm: auto (tau1 without a cut, else cut) | cut (unknown height at the cut level) | tau1 (at log10 τ = 0; logm: log10 m = 1.5)
         "start_file" => "",            # ltau/logm: start from an earlier output of the same cube (ln P on every level incl. the cut, heights)
         "checkpoint_every" => 0,       # ltau/logm: write <output stem>.ckpt.h5 after every N-th accepted step (0: off)
         "resume" => false,             # ltau/logm: start_file is a checkpoint: continue its solve (same Φ, step count, μ)
@@ -281,6 +281,10 @@ const HASH_IF_SET = union(Set("poisson." .* ["lm", "forcing", "cg_cap", "eta_min
                                                 "checkpoint_every", "resume"]),
                           Set("eos." .* ["model", "nlte_table_file", "nlte_correction"]), Set(["output.parallel_fs"]))
 
+"""Values hashed like the default (skipped): "cut" was the default of height_reference before "auto", so configs that set
+it keep their hashes (auto and cut give the same solve wherever there is a cut)."""
+const HASH_AS_DEFAULT = Dict("poisson.height_reference" => ("cut",))
+
 """SHA-256 of the canonical parsed config, excluding keys irrelevant to restart identity."""
 function config_hash(cfg::Config)
     excl = Set(["run.output", "run.overwrite", "mhs.restart_from"])
@@ -289,7 +293,8 @@ function config_hash(cfg::Config)
         nt = cfg.sections[sec]
         for (k, default) in entries
             "$sec.$k" in excl && continue
-            (sec == "view" || "$sec.$k" in HASH_IF_SET) && getfield(nt, Symbol(k)) == default && continue   # hashes of earlier configs unchanged
+            v = getfield(nt, Symbol(k))
+            (sec == "view" || "$sec.$k" in HASH_IF_SET) && (v == default || v in get(HASH_AS_DEFAULT, "$sec.$k", ())) && continue   # hashes of earlier configs unchanged
             print(io, sec, ".", k, "=", repr(getfield(nt, Symbol(k))), "\n")
         end
     end
