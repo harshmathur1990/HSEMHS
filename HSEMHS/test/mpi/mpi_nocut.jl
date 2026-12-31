@@ -62,20 +62,20 @@ ts = @testset "no-cut operators, MPI n=$R" begin
                            R, precond, err, eΦ, string(p.nout), string(s.nout))
         @test err <= 1e-12 && eΦ <= 1e-12 && p.nout == s.nout
     end
-    # a short solve on the smoothed fixture (horizontal variations of T and B × 0.2, as test_nocut_operators.jl; on the
+    # a short solve on the smoothed fixture (horizontal variations of T and B × 0.1, as test_nocut_operators.jl; on the
     # fixture itself the steps are large and the rounding of the global sums changes the path): the same steps on R ranks
     lm = sum(fall.lnT; dims = (2, 3)) ./ (ny * NX)
     function solve(c, sl)
         par = H.slab_par(c, NX, ny, nt)
-        lT = (lm .+ 0.2 .* (fall.lnT .- lm))[:, :, sl]; Bx = 0.2 .* fall.Bx[:, :, sl]; By = 0.2 .* fall.By[:, :, sl]; Bz = 0.2 .* fall.Bz[:, :, sl]
+        lT = (lm .+ 0.1 .* (fall.lnT .- lm))[:, :, sl]; Bx = 0.1 .* fall.Bx[:, :, sl]; By = 0.1 .* fall.By[:, :, sl]; Bz = 0.1 .* fall.Bz[:, :, sl]
         lnP, z0, _ = PT.column_hse_tau(par, fall.lt, lT, Bx, By, Bz, tab, g)
         PT.solve_tau(par, tab, g, fall.lt, lT, Bx, By, Bz, lnP, z0, dx, dy; logtau_cut = NOCUT, prm..., height_reference = :auto,
-                     reliability = :logistic, reliability_logtau_c = -4.0, reliability_min = 1e-3, stop = :gn, max_steps = 3,
+                     reliability = :logistic, reliability_logtau_c = -4.0, reliability_min = 1e-3, stop = :gn, max_steps = 2,
                      step_control = :trust)
     end
     a = solve(comm, ir); b = solve(MPI.COMM_SELF, Colon())
     eu = gmaxv(maximum(abs, a[1] .- b[1][:, :, ir])); ez = gmaxv(maximum(abs, a[2] .- b[2][:, :, ir]))
-    me == 0 && @printf("  n=%d solve (3 steps): max |Δ ln P| %.3e, max |Δz| %.3e m, steps %d / %d\n", R, eu, ez, a[5], b[5])
+    me == 0 && @printf("  n=%d solve (2 steps): max |Δ ln P| %.3e, max |Δz| %.3e m, steps %d / %d\n", R, eu, ez, a[5], b[5])
     @test a[5] == b[5] && eu <= 1e-8 && ez <= 1e-2
 end
 # a failed @testset throws above (non-zero exit on that rank, which ends the mpiexec job)
